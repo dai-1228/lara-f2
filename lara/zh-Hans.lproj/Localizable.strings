@@ -768,3 +768,13 @@
 "Emoji font overwrite refused for safety" = "为安全起见已拒绝覆盖 Emoji 字体";
 "Fetch Signed Profile" = "获取签名配置文件";
 "Fetching Signed Profile..." = "正在获取签名配置文件...";
+"Camera Tweaks" = "相机调整";
+"Animation Tweaks" = "动画调整";
+"System Tweaks" = "系统调整";
+"Flag Flipper" = "功能开关";
+"Tweak Loader" = "调整加载器";
+"VFS only (skips sandbox escape)" = "仅 VFS（跳过沙盒逃逸）";
+"MTE hardware detected: socket-carrier-only mode; ANE DMA disabled." = "检测到 MTE 硬件：仅使用套接字载体模式；已禁用 ANE DMA。";
+"MTE hardware: socket carrier required (ANE fallback refused) — see log" = "MTE 硬件：需要套接字载体（已拒绝 ANE 回退）— 请查看日志";
+"MTE hardware: socket carrier unavailable; ANE fallback active (may be unstable)." = "MTE 硬件：ANE 直连回退已启用（套接字载体不可用；模板校验已通过）。";
+"Profile/template invariant validation failed — see log" = "配置文件/模板不变量校验失败 — 请查看日志";

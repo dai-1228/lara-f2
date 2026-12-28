@@ -768,3 +768,13 @@
 "Emoji font overwrite refused for safety" = "Emoji font overwrite refused for safety";
 "Fetch Signed Profile" = "Fetch Signed Profile";
 "Fetching Signed Profile..." = "Fetching Signed Profile...";
+"Camera Tweaks" = "Camera Tweaks";
+"Animation Tweaks" = "Animation Tweaks";
+"System Tweaks" = "System Tweaks";
+"Flag Flipper" = "Flag Flipper";
+"Tweak Loader" = "Tweak Loader";
+"VFS only (skips sandbox escape)" = "VFS only (skips sandbox escape)";
+"MTE hardware detected: socket-carrier-only mode; ANE DMA disabled." = "MTE hardware detected: socket-carrier-only mode; ANE DMA disabled.";
+"MTE hardware: socket carrier required (ANE fallback refused) — see log" = "MTE hardware: socket carrier required (ANE fallback refused) — see log";
+"MTE hardware: ANE-direct fallback active (socket carrier unavailable; sealed templates verified)." = "MTE hardware: ANE-direct fallback active (socket carrier unavailable; sealed templates verified).";
+"Profile/template invariant validation failed — see log" = "Profile/template invariant validation failed — see log";
