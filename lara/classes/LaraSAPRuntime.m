@@ -114,6 +114,7 @@ static UIWindow *LaraSAPWindow(void)
         }
         self.webView = web;
         self.loaded = NO;
+        LaraCoreLog(@"verification runtime loading page=%@", pageURLString);
         NSURL *pageURL = [NSURL URLWithString:pageURLString];
         [web loadRequest:[NSURLRequest requestWithURL:pageURL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60.0]];
     });
@@ -162,6 +163,10 @@ static UIWindow *LaraSAPWindow(void)
 - (NSString *)executeScript:(NSString *)script arguments:(NSDictionary<NSString *, id> *)arguments timeout:(NSTimeInterval)timeout error:(NSError **)error
 {
     if (![self ensureLoaded:error]) return nil;
+    NSMutableDictionary<NSString *, id> *finalArguments = [NSMutableDictionary dictionaryWithDictionary:arguments ?: @{}];
+    NSString *proxy = [self proxyURLString];
+    if (proxy.length) finalArguments[@"proxy"] = proxy;
+    LaraCoreLog(@"verification request proxy=%@", proxy.length ? proxy : @"missing");
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [self.stateLock lock];
     self.pendingKind = 2;
@@ -185,7 +190,7 @@ static UIWindow *LaraSAPWindow(void)
             }
             return;
         }
-        [web callAsyncJavaScript:script arguments:arguments inFrame:nil inContentWorld:[WKContentWorld pageWorld] completionHandler:^(id result, NSError *jsError) {
+        [web callAsyncJavaScript:script arguments:finalArguments inFrame:nil inContentWorld:[WKContentWorld pageWorld] completionHandler:^(id result, NSError *jsError) {
             [self.stateLock lock];
             if (self.pendingKind != 2) {
                 [self.stateLock unlock];

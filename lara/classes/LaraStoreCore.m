@@ -684,6 +684,7 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
         self.port = ntohs(addr.sin_port);
         self.runtimeRoot = [[NSBundle mainBundle] URLForResource:@"SAPRuntime" withExtension:nil];
         self.started = YES;
+        LaraCoreLog(@"local server ready port=%u", (unsigned)self.port);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             while (self.listenFD >= 0) {
                 int client = accept(self.listenFD, NULL, NULL);
@@ -914,6 +915,7 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
     }
     NSString *prefix = [NSString stringWithFormat:@"/%@/", self.token];
     if (![components.path hasPrefix:prefix]) {
+        LaraCoreLog(@"local request prefix mismatch path=%@", components.path);
         [self replyFD:fd status:404 body:[NSData data] contentType:@"text/plain" extra:@{}];
         return;
     }
@@ -930,18 +932,22 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
         if ([method isEqualToString:@"POST"] && [upstream isEqualToString:@"https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"]) allowed = YES;
         NSURL *url = allowed ? [NSURL URLWithString:upstream] : nil;
         if (!url) {
+            LaraCoreLog(@"proxy request rejected method=%@ upstream=%@", method, upstream ?: @"missing");
             [self replyFD:fd status:403 body:[NSData data] contentType:@"text/plain" extra:@{}];
             return;
         }
+        LaraCoreLog(@"proxy request method=%@ upstream=%@", method, upstream);
         NSDictionary *proxyHeaders = isFinish
             ? @{@"Content-Type": @"application/x-apple-plist", @"Accept": @"*/*"}
             : @{@"Content-Type": @"application/x-plist"};
         NSError *requestError = nil;
         LaraHTTPResponse *response = [[LaraHTTPClient shared] requestURL:url method:method headers:proxyHeaders body:[method isEqualToString:@"POST"] ? body : nil allowRedirects:!isFinish timeout:60.0 error:&requestError];
         if (!response) {
+            LaraCoreLog(@"proxy upstream failed code=%ld", (long)(requestError ? requestError.code : 0));
             [self replyFD:fd status:502 body:[NSData data] contentType:@"text/plain" extra:@{}];
             return;
         }
+        LaraCoreLog(@"proxy upstream status=%ld", (long)response.response.statusCode);
         NSData *outData = response.data ?: [NSData data];
         NSString *outType = [response.response valueForHTTPHeaderField:@"Content-Type"] ?: @"application/octet-stream";
         if (isFinish) {
@@ -1000,6 +1006,7 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
         if (![method isEqualToString:@"HEAD"] && data.length) LaraSendAll(fd, data.bytes, data.length);
         return;
     }
+    LaraCoreLog(@"local request 404 path=%@", path ?: @"?");
     [self replyFD:fd status:404 body:[NSData data] contentType:@"text/plain" extra:@{}];
 }
 
