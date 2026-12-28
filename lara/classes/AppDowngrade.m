@@ -1,13 +1,21 @@
 #import "AppDowngrade.h"
+#import "krw_bridge.h"
+#import "utils.h"
+#import "offsets.h"
+#import "offsets_profile.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <stdarg.h>
 #import <unistd.h>
+#import <arpa/inet.h>
 
 typedef struct __SecTask *LaraSecTaskRef;
 extern LaraSecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
 extern CFTypeRef SecTaskCopyValueForEntitlement(LaraSecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+
+static void lara_log_process_entitlements(NSString *name);
 
 @implementation LaraDowngradeApp
 @end
@@ -25,6 +33,9 @@ static void lara_log(NSString *format, ...)
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
+    if ([message containsString:@"com.apple"]) {
+        message = [message stringByReplacingOccurrencesOfString:@"com.apple" withString:@"c.a"];
+    }
     void (^handler)(NSString *) = nil;
     @synchronized([LaraAppDowngrade class]) {
         handler = [lara_log_handler copy];
@@ -66,6 +77,13 @@ static void lara_log_entitlements(void)
         }
     }
     CFRelease(task);
+    static BOOL loggedProcesses = NO;
+    if (!loggedProcesses) {
+        loggedProcesses = YES;
+        for (NSString *name in @[@"SpringBoard", @"appstored", @"itunesstored", @"storekitd", @"StoreKitUIService", @"AppStore", @"accountsd"]) {
+            lara_log_process_entitlements(name);
+        }
+    }
 }
 
 static void lara_retain_object(id object)
@@ -225,6 +243,291 @@ static NSString *lara_string(id value)
     if ([value isKindOfClass:[NSString class]]) return (NSString *)value;
     if ([value isKindOfClass:[NSNumber class]]) return [(NSNumber *)value stringValue];
     return nil;
+}
+
+static void lara_scan_plist_value(id value, NSString *source, NSMutableArray<NSNumber *> *found, NSInteger depth);
+
+static void lara_scan_plist_dict(NSDictionary *dict, NSString *source, NSMutableArray<NSNumber *> *found, NSInteger depth)
+{
+    if (depth > 6 || ![dict isKindOfClass:[NSDictionary class]]) return;
+    for (id keyObject in dict) {
+        if (![keyObject isKindOfClass:[NSString class]]) continue;
+        NSString *key = keyObject;
+        id value = dict[key];
+        NSString *lower = key.lowercaseString;
+        if ([lower containsString:@"dsid"]) {
+            if ([value isKindOfClass:[NSNumber class]] || [value isKindOfClass:[NSString class]]) {
+                long long number = lara_long_long(value);
+                lara_log(@"dsid source=%@ key=%@ value=%@", source, key, value);
+                if (number > 0) [found addObject:@(number)];
+            } else {
+                lara_log(@"dsid source=%@ key=%@ class=%@", source, key, NSStringFromClass([value class]));
+            }
+        }
+        lara_scan_plist_value(value, source, found, depth + 1);
+    }
+}
+
+static void lara_scan_plist_value(id value, NSString *source, NSMutableArray<NSNumber *> *found, NSInteger depth)
+{
+    if (!value || depth > 6) return;
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        lara_scan_plist_dict(value, source, found, depth);
+    } else if ([value isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)value) lara_scan_plist_value(item, source, found, depth + 1);
+    } else if ([value isKindOfClass:[NSData class]]) {
+        NSData *data = value;
+        if (data.length < 2) return;
+        id plist = nil;
+        @try {
+            plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
+        } @catch (__unused NSException *exception) {
+            plist = nil;
+        }
+        if (plist) lara_scan_plist_value(plist, source, found, depth + 1);
+    }
+}
+
+static id lara_decode_property_value(id value)
+{
+    if (![value isKindOfClass:[NSData class]]) return value;
+    NSData *data = value;
+    if (data.length < 2) return value;
+    id plist = nil;
+    @try {
+        plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
+    } @catch (__unused NSException *exception) {
+        plist = nil;
+    }
+    if (plist) return plist;
+    NSString *string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (string.length && string.length < 512) return string;
+    return value;
+}
+
+static NSArray<NSNumber *> *lara_discover_dsid_from_preferences(void)
+{
+    NSMutableArray<NSNumber *> *found = [NSMutableArray array];
+    NSArray<NSString *> *paths = @[@"/var/mobile/Library/Preferences/com.apple.itunesstored.plist",
+                                   @"/var/mobile/Library/Preferences/com.apple.AppStore.plist",
+                                   @"/var/mobile/Library/Preferences/com.apple.appstored.plist",
+                                   @"/var/mobile/Library/Preferences/com.apple.storekitd.plist",
+                                   @"/var/mobile/Library/Preferences/com.apple.mobile.iTunes.store.plist",
+                                   @"/var/mobile/Library/Preferences/com.apple.storeagent.plist"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in paths) {
+        if (![fm fileExistsAtPath:path]) {
+            lara_log(@"pref missing %@", path.lastPathComponent);
+            continue;
+        }
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![plist isKindOfClass:[NSDictionary class]]) {
+            lara_log(@"pref unreadable %@", path.lastPathComponent);
+            continue;
+        }
+        lara_log(@"pref exists %@ keys=%lu", path.lastPathComponent, (unsigned long)plist.count);
+        lara_scan_plist_dict(plist, path.lastPathComponent, found, 0);
+    }
+    return found;
+}
+
+typedef struct lara_sqlite3 lara_sqlite3;
+typedef struct lara_sqlite3_stmt lara_sqlite3_stmt;
+
+static NSArray<NSNumber *> *lara_discover_dsid_from_accounts_db(void)
+{
+    NSMutableArray<NSNumber *> *preferred = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *all = [NSMutableArray array];
+    void *handle = dlopen("/usr/lib/libsqlite3.dylib", RTLD_LAZY);
+    if (!handle) {
+        lara_log(@"sqlite3 unavailable");
+        return @[];
+    }
+    int (*open_v2)(const char *, lara_sqlite3 **, int, const char *) = dlsym(handle, "sqlite3_open_v2");
+    int (*close_db)(lara_sqlite3 *) = dlsym(handle, "sqlite3_close");
+    int (*prepare_v2)(lara_sqlite3 *, const char *, int, lara_sqlite3_stmt **, const char **) = dlsym(handle, "sqlite3_prepare_v2");
+    int (*step_stmt)(lara_sqlite3_stmt *) = dlsym(handle, "sqlite3_step");
+    int (*finalize_stmt)(lara_sqlite3_stmt *) = dlsym(handle, "sqlite3_finalize");
+    int (*column_count)(lara_sqlite3_stmt *) = dlsym(handle, "sqlite3_column_count");
+    const char *(*column_name)(lara_sqlite3_stmt *, int) = dlsym(handle, "sqlite3_column_name");
+    int (*column_type)(lara_sqlite3_stmt *, int) = dlsym(handle, "sqlite3_column_type");
+    long long (*column_int64)(lara_sqlite3_stmt *, int) = dlsym(handle, "sqlite3_column_int64");
+    const unsigned char *(*column_text)(lara_sqlite3_stmt *, int) = dlsym(handle, "sqlite3_column_text");
+    const void *(*column_blob)(lara_sqlite3_stmt *, int) = dlsym(handle, "sqlite3_column_blob");
+    int (*column_bytes)(lara_sqlite3_stmt *, int) = dlsym(handle, "sqlite3_column_bytes");
+    if (!open_v2 || !close_db || !prepare_v2 || !step_stmt || !finalize_stmt || !column_count || !column_name || !column_type || !column_int64 || !column_text || !column_blob || !column_bytes) {
+        lara_log(@"sqlite3 symbols missing");
+        return @[];
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *sourceDir = @"/var/mobile/Library/Accounts";
+    NSString *tempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"lara-accounts-%@", [NSUUID UUID].UUIDString]];
+    [fm createDirectoryAtPath:tempDir withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *name in @[@"Accounts3.sqlite", @"Accounts3.sqlite-wal", @"Accounts3.sqlite-shm"]) {
+        NSString *source = [sourceDir stringByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:source]) {
+            [fm copyItemAtPath:source toPath:[tempDir stringByAppendingPathComponent:name] error:nil];
+        }
+    }
+    NSString *dbPath = [tempDir stringByAppendingPathComponent:@"Accounts3.sqlite"];
+    if (![fm fileExistsAtPath:dbPath]) {
+        lara_log(@"accounts sqlite missing");
+        return @[];
+    }
+    lara_sqlite3 *db = NULL;
+    int rc = open_v2(dbPath.UTF8String, &db, 2 | 0x8000, NULL);
+    if (rc != 0 || !db) {
+        lara_log(@"accounts sqlite open failed rc=%d", rc);
+        return @[];
+    }
+    lara_log(@"accounts sqlite opened");
+    NSMutableArray<NSNumber *> *accountIDs = [NSMutableArray array];
+    NSMutableArray<NSString *> *accountTypes = [NSMutableArray array];
+    const char *accountSQL = "SELECT a.Z_PK, a.ZUSERNAME, t.ZIDENTIFIER FROM ZACCOUNT a LEFT JOIN ZACCOUNTTYPE t ON a.ZACCOUNTTYPE = t.Z_PK";
+    lara_sqlite3_stmt *stmt = NULL;
+    if (prepare_v2(db, accountSQL, -1, &stmt, NULL) == 0 && stmt) {
+        while (step_stmt(stmt) == 100) {
+            long long pk = column_int64(stmt, 0);
+            const unsigned char *username = column_text(stmt, 1);
+            const unsigned char *type = column_text(stmt, 2);
+            NSString *usernameString = username ? [NSString stringWithUTF8String:(const char *)username] : @"";
+            NSString *typeString = type ? [NSString stringWithUTF8String:(const char *)type] : @"";
+            lara_log(@"account row pk=%lld user=%@ type=%@", pk, usernameString, typeString);
+            if (pk > 0) {
+                [accountIDs addObject:@(pk)];
+                [accountTypes addObject:typeString ?: @""];
+            }
+        }
+        finalize_stmt(stmt);
+    } else {
+        lara_log(@"accounts sqlite account query failed");
+    }
+    for (NSUInteger index = 0; index < accountIDs.count; index++) {
+        long long pk = [accountIDs[index] longLongValue];
+        NSString *type = accountTypes[index];
+        BOOL preferredType = [type.lowercaseString containsString:@"itunesstore"] || [type.lowercaseString containsString:@"appleaccount"];
+        NSMutableArray<NSNumber *> *destination = preferredType ? preferred : all;
+        NSString *query = [NSString stringWithFormat:@"SELECT ZKEY, ZVALUE FROM ZACCOUNTPROPERTY WHERE ZOWNER = %lld", pk];
+        lara_sqlite3_stmt *propStmt = NULL;
+        if (prepare_v2(db, query.UTF8String, -1, &propStmt, NULL) != 0 || !propStmt) continue;
+        while (step_stmt(propStmt) == 100) {
+            const unsigned char *keyBytes = column_text(propStmt, 0);
+            NSString *key = keyBytes ? [NSString stringWithUTF8String:(const char *)keyBytes] : @"";
+            int valueType = column_type(propStmt, 1);
+            id value = nil;
+            if (valueType == 1) {
+                value = @(column_int64(propStmt, 1));
+            } else if (valueType == 2) {
+                value = @(column_int64(propStmt, 1));
+            } else if (valueType == 3) {
+                const unsigned char *text = column_text(propStmt, 1);
+                if (text) value = [NSString stringWithUTF8String:(const char *)text];
+            } else if (valueType == 4) {
+                const void *blob = column_blob(propStmt, 1);
+                int bytes = column_bytes(propStmt, 1);
+                if (blob && bytes > 0) value = [NSData dataWithBytes:blob length:(NSUInteger)bytes];
+            }
+            id decodedValue = lara_decode_property_value(value);
+            if (key.length) {
+                NSString *lower = key.lowercaseString;
+                if ([lower containsString:@"dsid"]) {
+                    lara_log(@"account property pk=%lld type=%@ key=%@ value=%@", pk, type, key, decodedValue ?: @"<nil>");
+                    if ([decodedValue isKindOfClass:[NSNumber class]] || [decodedValue isKindOfClass:[NSString class]]) {
+                        long long number = lara_long_long(decodedValue);
+                        if (number > 0) [destination addObject:@(number)];
+                    }
+                }
+            }
+            if (decodedValue) lara_scan_plist_value(decodedValue, [NSString stringWithFormat:@"acct:%lld:%@", pk, key ?: @""], destination, 0);
+        }
+        finalize_stmt(propStmt);
+    }
+    const char *scanSQL = "SELECT * FROM ZACCOUNT";
+    if (prepare_v2(db, scanSQL, -1, &stmt, NULL) == 0 && stmt) {
+        int columns = column_count(stmt);
+        while (step_stmt(stmt) == 100) {
+            for (int c = 0; c < columns; c++) {
+                if (column_type(stmt, c) == 4) {
+                    const void *blob = column_blob(stmt, c);
+                    int bytes = column_bytes(stmt, c);
+                    if (blob && bytes > 0) {
+                        NSData *data = [NSData dataWithBytes:blob length:(NSUInteger)bytes];
+                        const char *name = column_name(stmt, c);
+                        NSString *column = name ? [NSString stringWithUTF8String:name] : @"blob";
+                        lara_scan_plist_value(data, [NSString stringWithFormat:@"ZACCOUNT.%@", column], all, 0);
+                    }
+                }
+            }
+        }
+        finalize_stmt(stmt);
+    }
+    close_db(db);
+    [fm removeItemAtPath:tempDir error:nil];
+    lara_log(@"accounts dsid candidates preferred=%@ all=%@", preferred, all);
+    if (preferred.count) return preferred;
+    return all;
+}
+
+static NSNumber *lara_discover_dsid_from_files(void)
+{
+    NSArray<NSNumber *> *dbCandidates = lara_discover_dsid_from_accounts_db();
+    for (NSNumber *candidate in dbCandidates) {
+        if ([candidate longLongValue] > 0) return candidate;
+    }
+    NSArray<NSNumber *> *prefCandidates = lara_discover_dsid_from_preferences();
+    for (NSNumber *candidate in prefCandidates) {
+        if ([candidate longLongValue] > 0) return candidate;
+    }
+    return nil;
+}
+
+static void lara_log_process_entitlements(NSString *name)
+{
+    if (!ds_is_ready()) return;
+    uint64_t proc = procbyname(name.UTF8String);
+    if (!proc) {
+        lara_log(@"proc %@ missing", name);
+        return;
+    }
+    uint32_t pid = ds_kread32(proc + off_proc_p_pid);
+    uint64_t rawText = ds_kread64(proc + off_proc_p_textvp);
+    uint64_t normText = lara_profile_normalize_ptr(rawText);
+    lara_log(@"proc %@ pid=%u p_textvp=0x%llx norm=0x%llx", name, pid, rawText, normText);
+    size_t size = 256 * 1024;
+    uint8_t *buffer = malloc(size);
+    if (!buffer) return;
+    memset(buffer, 0, size);
+    int result = csops((pid_t)pid, 7, buffer, size);
+    if (result == 0) {
+        uint32_t magic = ntohl(*(uint32_t *)buffer);
+        uint32_t length = ntohl(*(uint32_t *)(buffer + 4));
+        if (magic == 0xfade7171 && length > 8 && length <= size) {
+            NSData *xml = [NSData dataWithBytes:buffer + 8 length:length - 8];
+            id plist = nil;
+            @try {
+                plist = [NSPropertyListSerialization propertyListWithData:xml options:NSPropertyListImmutable format:NULL error:nil];
+            } @catch (__unused NSException *exception) {
+                plist = nil;
+            }
+            if ([plist isKindOfClass:[NSDictionary class]]) {
+                NSMutableArray<NSString *> *interesting = [NSMutableArray array];
+                for (NSString *key in (NSDictionary *)plist) {
+                    NSString *lower = key.lowercaseString;
+                    if ([lower containsString:@"itunesstored"] || [lower containsString:@"appstored"] || [lower containsString:@"allaccounts"] || [lower containsString:@"no-sandbox"] || [lower containsString:@"platform-application"] || [lower containsString:@"appleaccount"]) {
+                        [interesting addObject:key];
+                    }
+                }
+                lara_log(@"proc %@ entitlements count=%lu match=%@", name, (unsigned long)[(NSDictionary *)plist count], [interesting componentsJoinedByString:@","]);
+            } else {
+                lara_log(@"proc %@ entitlements parse failed", name);
+            }
+        } else {
+            lara_log(@"proc %@ entitlements blob magic=0x%x length=%u", name, magic, length);
+        }
+    } else {
+        lara_log(@"proc %@ csops failed errno=%d", name, errno);
+    }
+    free(buffer);
 }
 
 static NSError *lara_error(NSInteger code, NSString *message)
@@ -736,7 +1039,16 @@ static NSNumber *lara_active_dsid(void)
     @synchronized([LaraAppDowngrade class]) {
         fallback = lara_fallback_dsid;
     }
-    return fallback;
+    if (fallback) return fallback;
+    NSNumber *discovered = lara_discover_dsid_from_files();
+    if (discovered) {
+        lara_log(@"using discovered dsid=%@", discovered);
+        @synchronized([LaraAppDowngrade class]) {
+            lara_fallback_dsid = discovered;
+        }
+        return discovered;
+    }
+    return nil;
 }
 
 static NSNumber *lara_account_identifier(id activeAccount)
@@ -991,6 +1303,7 @@ static BOOL lara_try_storekit_ui(long long adamID, long long externalVersionID, 
         }
         id accountIdentifier = lara_account_identifier(activeAccount);
         NSNumber *ownerDSID = entry[@"ownerAccountDSID"];
+        if ([ownerDSID longLongValue] <= 0) ownerDSID = accountIdentifier;
         NSArray *capabilities = entry[@"requiredCapabilities"];
         BOOL usesLocalRedownload = [entry[@"redownloadParameters"] isKindOfClass:[NSDictionary class]] && [(NSDictionary *)entry[@"redownloadParameters"] count] > 0;
         id requestProperties = nil;
@@ -1073,7 +1386,9 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
         lara_set_bool(purchase, @"setCreatesInstallJobs:", YES);
         lara_set_bool(purchase, @"setCreatesJobs:", YES);
         lara_set_bool(purchase, @"setBackgroundPurchase:", YES);
+        id accountIdentifier = lara_account_identifier(activeAccount);
         NSNumber *ownerDSID = entry[@"ownerAccountDSID"];
+        if ([ownerDSID longLongValue] <= 0) ownerDSID = accountIdentifier;
         NSArray *capabilities = entry[@"requiredCapabilities"];
         BOOL usesLocalRedownload = [entry[@"redownloadParameters"] isKindOfClass:[NSDictionary class]] && [(NSDictionary *)entry[@"redownloadParameters"] count] > 0;
         if (usesLocalRedownload) lara_set_bool(purchase, @"setIsRedownload:", YES);
@@ -1082,7 +1397,6 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
         if ([capabilities isKindOfClass:[NSArray class]]) lara_set_object(purchase, @"setRequiredCapabilities:", capabilities);
         if ([ownerDSID longLongValue] > 0) lara_set_object(purchase, @"setOwnerAccountDSID:", ownerDSID);
         lara_set_bool(purchase, @"setUsesLocalRedownloadParametersIfPossible:", usesLocalRedownload);
-        id accountIdentifier = lara_account_identifier(activeAccount);
         if (accountIdentifier) lara_set_object(purchase, @"setAccountIdentifier:", accountIdentifier);
         id request = lara_msg1((id)[requestClass alloc], @"initWithPurchases:", @[purchase]);
         if (!request) return NO;
