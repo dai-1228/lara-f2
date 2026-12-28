@@ -1,0 +1,1044 @@
+#import "AppDowngrade.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+#import <stdarg.h>
+
+@implementation LaraDowngradeApp
+@end
+
+@implementation LaraDowngradeVersion
+@end
+
+static void (^lara_log_handler)(NSString *message) = nil;
+static NSMutableArray *lara_retained = nil;
+
+static void lara_log(NSString *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    void (^handler)(NSString *) = nil;
+    @synchronized([LaraAppDowngrade class]) {
+        handler = [lara_log_handler copy];
+    }
+    if (handler) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            handler(message);
+        });
+    }
+    NSLog(@"[downgrade] %@", message);
+}
+
+static void lara_retain_object(id object)
+{
+    if (!object) return;
+    @synchronized([LaraAppDowngrade class]) {
+        if (!lara_retained) lara_retained = [NSMutableArray array];
+        [lara_retained addObject:object];
+    }
+}
+
+static void lara_load_framework(NSString *path)
+{
+    static NSMutableSet *loaded = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        loaded = [NSMutableSet set];
+    });
+    @synchronized(loaded) {
+        if ([loaded containsObject:path]) return;
+        if (dlopen(path.UTF8String, RTLD_LAZY | RTLD_GLOBAL)) {
+            [loaded addObject:path];
+        }
+    }
+}
+
+static void lara_load_ls(void)
+{
+    lara_load_framework(@"/System/Library/Frameworks/CoreServices.framework/CoreServices");
+    lara_load_framework(@"/System/Library/PrivateFrameworks/MobileCoreServices.framework/MobileCoreServices");
+}
+
+static void lara_load_store(void)
+{
+    lara_load_ls();
+    lara_load_framework(@"/System/Library/PrivateFrameworks/StoreServices.framework/StoreServices");
+    lara_load_framework(@"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/AppStoreDaemon");
+}
+
+static void lara_load_storekit_ui(void)
+{
+    lara_load_framework(@"/System/Library/PrivateFrameworks/StoreKitUI.framework/StoreKitUI");
+}
+
+static id lara_msg0(id object, NSString *selectorName)
+{
+    if (!object) return nil;
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![object respondsToSelector:selector]) return nil;
+    @try {
+        return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static id lara_msg1(id object, NSString *selectorName, id argument)
+{
+    if (!object) return nil;
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![object respondsToSelector:selector]) return nil;
+    @try {
+        return ((id (*)(id, SEL, id))objc_msgSend)(object, selector, argument);
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static void lara_set_object(id object, NSString *selectorName, id argument)
+{
+    if (!object) return;
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![object respondsToSelector:selector]) return;
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(object, selector, argument);
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+static void lara_set_bool(id object, NSString *selectorName, BOOL argument)
+{
+    if (!object) return;
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![object respondsToSelector:selector]) return;
+    @try {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(object, selector, argument);
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+static void lara_set_value(id object, NSString *key, id value)
+{
+    if (!object || !key.length) return;
+    @try {
+        [object setValue:value forKey:key];
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+static id lara_value(id object, NSString *key)
+{
+    if (!object || !key.length) return nil;
+    if ([object isKindOfClass:[NSDictionary class]]) {
+        return [(NSDictionary *)object objectForKey:key];
+    }
+    if (![object respondsToSelector:@selector(valueForKey:)]) return nil;
+    @try {
+        return [object valueForKey:key];
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static id lara_first_value(id object, NSArray<NSString *> *keys)
+{
+    for (NSString *key in keys) {
+        id value = lara_value(object, key);
+        if (value && ![value isKindOfClass:[NSNull class]]) return value;
+    }
+    return nil;
+}
+
+static BOOL lara_bool(id value)
+{
+    if ([value isKindOfClass:[NSNumber class]]) return [(NSNumber *)value boolValue];
+    if ([value isKindOfClass:[NSString class]]) return [(NSString *)value boolValue];
+    return NO;
+}
+
+static long long lara_long_long(id value)
+{
+    if ([value isKindOfClass:[NSNumber class]]) return [(NSNumber *)value longLongValue];
+    if ([value isKindOfClass:[NSString class]]) return [(NSString *)value longLongValue];
+    return 0;
+}
+
+static NSString *lara_string(id value)
+{
+    if ([value isKindOfClass:[NSString class]]) return (NSString *)value;
+    if ([value isKindOfClass:[NSNumber class]]) return [(NSNumber *)value stringValue];
+    return nil;
+}
+
+static NSError *lara_error(NSInteger code, NSString *message)
+{
+    return [NSError errorWithDomain:@"LaraAppDowngrade" code:code userInfo:@{NSLocalizedDescriptionKey: message ?: @"App downgrade failed."}];
+}
+
+static NSString *lara_form_encode(id value)
+{
+    NSString *string = [value isKindOfClass:[NSString class]] ? (NSString *)value : [value description];
+    if (!string) string = @"";
+    NSMutableCharacterSet *allowed = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
+    [allowed removeCharactersInString:@"&=+?"];
+    return [string stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+}
+
+static void lara_fetch_json(NSURL *url, void (^completion)(id json, NSError *error))
+{
+    if (!url) {
+        completion(nil, lara_error(-1, @"Invalid URL."));
+        return;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData timeoutInterval:20.0];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (error) {
+            completion(nil, error);
+            return;
+        }
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)response statusCode] : 0;
+        if (status < 200 || status >= 300) {
+            completion(nil, lara_error(status, [NSString stringWithFormat:@"Server returned HTTP %ld.", (long)status]));
+            return;
+        }
+        if (!data.length) {
+            completion(nil, lara_error(-2, @"Empty server response."));
+            return;
+        }
+        NSError *jsonError = nil;
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+        if (jsonError || !json) {
+            completion(nil, jsonError ?: lara_error(-3, @"Invalid server response."));
+            return;
+        }
+        completion(json, nil);
+    }];
+    [task resume];
+}
+
+static UIImage *lara_icon_from_bundle(NSString *bundlePath, NSDictionary *info)
+{
+    if (!bundlePath.length || !info) return nil;
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    NSDictionary *icons = [info[@"CFBundleIcons"] isKindOfClass:[NSDictionary class]] ? info[@"CFBundleIcons"] : nil;
+    NSDictionary *primary = [icons[@"CFBundlePrimaryIcon"] isKindOfClass:[NSDictionary class]] ? icons[@"CFBundlePrimaryIcon"] : nil;
+    if ([primary[@"CFBundleIconFiles"] isKindOfClass:[NSArray class]]) {
+        [names addObjectsFromArray:primary[@"CFBundleIconFiles"]];
+    }
+    if ([primary[@"CFBundleIconName"] isKindOfClass:[NSString class]]) {
+        [names addObject:primary[@"CFBundleIconName"]];
+    }
+    if ([info[@"CFBundleIconFiles"] isKindOfClass:[NSArray class]]) {
+        [names addObjectsFromArray:info[@"CFBundleIconFiles"]];
+    }
+    if ([info[@"CFBundleIconFile"] isKindOfClass:[NSString class]]) {
+        [names addObject:info[@"CFBundleIconFile"]];
+    }
+    for (NSString *name in [[names reverseObjectEnumerator] allObjects]) {
+        if (![name isKindOfClass:[NSString class]] || !name.length) continue;
+        NSString *base = [bundlePath stringByAppendingPathComponent:name];
+        NSArray<NSString *> *candidates = @[base,
+                                           [base stringByAppendingString:@"@2x.png"],
+                                           [base stringByAppendingString:@".png"],
+                                           [base stringByAppendingString:@"@3x.png"]];
+        for (NSString *candidate in candidates) {
+            UIImage *image = [UIImage imageWithContentsOfFile:candidate];
+            if (image) return image;
+        }
+    }
+    return nil;
+}
+
+static LaraDowngradeApp *lara_app_from_bundle_path(NSString *appPath)
+{
+    if (!appPath.length) return nil;
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
+    if (![info isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *bundleID = lara_string(info[@"CFBundleIdentifier"]);
+    if (!bundleID.length) return nil;
+    NSDictionary *metadata = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"iTunesMetadata.plist"]];
+    if (![metadata isKindOfClass:[NSDictionary class]]) metadata = nil;
+    NSString *name = lara_string(info[@"CFBundleDisplayName"]) ?: lara_string(info[@"CFBundleName"]) ?: bundleID;
+    NSString *version = lara_string(info[@"CFBundleShortVersionString"]) ?: @"";
+    NSString *build = lara_string(info[@"CFBundleVersion"]) ?: @"";
+    long long adamID = lara_long_long(lara_first_value(metadata, @[@"itemId", @"itemID", @"adamId"]));
+    long long externalID = lara_long_long(lara_first_value(metadata, @[@"softwareVersionExternalIdentifier", @"externalVersionIdentifier"]));
+    LaraDowngradeApp *app = [LaraDowngradeApp new];
+    app.bundleID = bundleID;
+    app.name = name;
+    app.version = version;
+    app.build = build;
+    app.adamID = adamID;
+    app.externalVersionID = externalID;
+    app.bundlePath = appPath;
+    app.icon = lara_icon_from_bundle(appPath, info);
+    return app;
+}
+
+static NSArray *lara_scan_bundle_apps(void)
+{
+    NSMutableDictionary<NSString *, LaraDowngradeApp *> *apps = [NSMutableDictionary dictionary];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *roots = @[@"/private/var/containers/Bundle/Application",
+                                   @"/var/containers/Bundle/Application"];
+    for (NSString *root in roots) {
+        NSArray<NSString *> *containers = [fm contentsOfDirectoryAtPath:root error:nil];
+        for (NSString *container in containers) {
+            NSString *containerPath = [root stringByAppendingPathComponent:container];
+            NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:containerPath error:nil];
+            for (NSString *item in items) {
+                if (![item hasSuffix:@".app"]) continue;
+                NSString *appPath = [containerPath stringByAppendingPathComponent:item];
+                LaraDowngradeApp *app = lara_app_from_bundle_path(appPath);
+                if (app && !apps[app.bundleID]) apps[app.bundleID] = app;
+            }
+        }
+    }
+    return apps.allValues;
+}
+
+static id lara_capture_request_properties(id object, NSUInteger depth)
+{
+    if (!object || depth > 2) return nil;
+    NSString *className = NSStringFromClass([object class]);
+    if ([className containsString:@"URLRequestProperties"]) return object;
+    if ([object isKindOfClass:[NSURLRequest class]]) {
+        Class propertiesClass = NSClassFromString(@"SSURLRequestProperties");
+        if (propertiesClass) {
+            id properties = lara_msg1((id)[propertiesClass alloc], @"initWithURLRequest:", object);
+            if (properties) return properties;
+        }
+    }
+    id properties = lara_value(object, @"requestProperties");
+    if (properties && properties != object && ![properties isKindOfClass:[NSNull class]]) {
+        id nested = lara_capture_request_properties(properties, depth + 1);
+        if (nested) return nested;
+    }
+    for (NSString *key in @[@"purchase", @"request", @"item", @"offer"]) {
+        id nestedObject = lara_value(object, key);
+        if (nestedObject && nestedObject != object) {
+            id nested = lara_capture_request_properties(nestedObject, depth + 1);
+            if (nested) return nested;
+        }
+    }
+    return nil;
+}
+
+static NSDictionary *lara_parse_redownload_parameters(id raw)
+{
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSDictionary *source = nil;
+    if ([raw isKindOfClass:[NSDictionary class]]) {
+        source = raw;
+    } else if ([raw isKindOfClass:[NSString class]] && [(NSString *)raw length]) {
+        NSString *query = (NSString *)raw;
+        if ([query hasPrefix:@"?"]) query = [query substringFromIndex:1];
+        NSURLComponents *components = [[NSURLComponents alloc] init];
+        components.query = query;
+        NSMutableDictionary *parsed = [NSMutableDictionary dictionary];
+        for (NSURLQueryItem *item in components.queryItems) {
+            if (item.name.length && item.value.length) parsed[item.name] = item.value;
+        }
+        source = parsed;
+    }
+    if (!source) return result;
+    NSArray<NSString *> *allowed = @[@"appExtVrsId", @"pg", @"price", @"pricingParameters", @"productType", @"salableAdamId"];
+    for (NSString *key in allowed) {
+        id value = source[key];
+        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) {
+            result[key] = value;
+        } else if ([value isKindOfClass:[NSNumber class]]) {
+            result[key] = [(NSNumber *)value stringValue];
+        }
+    }
+    return result;
+}
+
+static NSString *lara_build_buy_parameters(long long adamID, long long externalVersionID, NSDictionary *redownloadParameters, BOOL installed)
+{
+    NSMutableDictionary *params = [NSMutableDictionary dictionaryWithDictionary:redownloadParameters ?: @{}];
+    if (redownloadParameters.count > 0) {
+        if (!params[@"productType"]) params[@"productType"] = @"C";
+        if (!params[@"price"]) params[@"price"] = @"0";
+        if (!params[@"pricingParameters"]) params[@"pricingParameters"] = @"STDRDL";
+    } else {
+        params[@"productType"] = @"C";
+        params[@"price"] = @"0";
+        params[@"pricingParameters"] = @"STDQ";
+    }
+    params[@"salableAdamId"] = [NSString stringWithFormat:@"%lld", adamID];
+    params[@"appExtVrsId"] = [NSString stringWithFormat:@"%lld", externalVersionID];
+    if (!params[@"clientBuyId"]) params[@"clientBuyId"] = @"1";
+    params[@"appstoreplus"] = @"1";
+    params[@"installed"] = installed ? @"1" : @"0";
+    if ([params[@"pricingParameters"] isEqualToString:@"STDRDL"] && ![params[@"pg"] length]) {
+        params[@"pg"] = @"default";
+    }
+    NSArray<NSString *> *keys = [[params allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:keys.count];
+    for (NSString *key in keys) {
+        [parts addObject:[NSString stringWithFormat:@"%@=%@", lara_form_encode(key), lara_form_encode(params[key])]];
+    }
+    return [parts componentsJoinedByString:@"&"];
+}
+
+static NSArray<LaraDowngradeVersion *> *lara_parse_versions(id json)
+{
+    id array = nil;
+    if ([json isKindOfClass:[NSArray class]]) {
+        array = json;
+    } else if ([json isKindOfClass:[NSDictionary class]]) {
+        array = lara_first_value(json, @[@"data", @"versions", @"results"]);
+    }
+    if (![array isKindOfClass:[NSArray class]]) return @[];
+    NSMutableDictionary<NSNumber *, LaraDowngradeVersion *> *byID = [NSMutableDictionary dictionary];
+    for (id item in (NSArray *)array) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *dict = item;
+        long long externalID = lara_long_long(lara_first_value(dict, @[@"external_identifier", @"externalIdentifier", @"externalVersionId", @"external_version_id", @"externalVersionID", @"id"]));
+        if (externalID <= 0) continue;
+        NSString *displayVersion = lara_string(lara_first_value(dict, @[@"bundle_version", @"bundleVersion", @"displayVersion", @"version", @"shortVersion"]));
+        if (!displayVersion.length) displayVersion = [NSString stringWithFormat:@"%lld", externalID];
+        NSString *build = lara_string(lara_first_value(dict, @[@"bundle_build", @"build"]));
+        unsigned long long size = (unsigned long long)lara_long_long(lara_first_value(dict, @[@"size", @"fileSize", @"bytes"]));
+        NSString *date = lara_string(lara_first_value(dict, @[@"created_at", @"createdAt", @"date", @"releaseDate"]));
+        LaraDowngradeVersion *version = [LaraDowngradeVersion new];
+        version.externalVersionID = externalID;
+        version.displayVersion = displayVersion;
+        version.build = build ?: @"";
+        version.size = size;
+        version.date = date ?: @"";
+        byID[@(externalID)] = version;
+    }
+    return [byID.allValues sortedArrayUsingComparator:^NSComparisonResult(LaraDowngradeVersion *a, LaraDowngradeVersion *b) {
+        if (a.externalVersionID > b.externalVersionID) return NSOrderedAscending;
+        if (a.externalVersionID < b.externalVersionID) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+}
+
+static id lara_active_store_account(void)
+{
+    lara_load_store();
+    Class storeClass = NSClassFromString(@"SSAccountStore");
+    id store = lara_msg0((id)storeClass, @"defaultStore");
+    return lara_msg0(store, @"activeAccount");
+}
+
+static NSNumber *lara_active_dsid(void)
+{
+    id account = lara_active_store_account();
+    long long dsid = lara_long_long(lara_first_value(account, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]));
+    if (dsid <= 0) return nil;
+    return @(dsid);
+}
+
+static id lara_application_proxy(NSString *bundleID)
+{
+    if (!bundleID.length) return nil;
+    lara_load_ls();
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    return lara_msg1((id)proxyClass, @"applicationProxyForIdentifier:", bundleID);
+}
+
+static NSDictionary *lara_entry_from_history_row(id row, long long adamID, NSString *bundleID)
+{
+    NSDictionary *dict = nil;
+    id value = lara_value(row, @"dictionary");
+    if ([value isKindOfClass:[NSDictionary class]]) dict = value;
+    if (!dict) {
+        value = lara_value(row, @"rawDictionary");
+        if ([value isKindOfClass:[NSDictionary class]]) dict = value;
+    }
+    if (!dict && [row isKindOfClass:[NSDictionary class]]) dict = row;
+    long long rowID = lara_long_long(lara_value(row, @"storeItemID"));
+    if (rowID <= 0 && dict) rowID = lara_long_long(lara_first_value(dict, @[@"storeItemID", @"itemId", @"adamId", @"salableAdamId"]));
+    NSString *rowBundleID = lara_string(lara_value(row, @"bundleID"));
+    if (!rowBundleID.length && dict) rowBundleID = lara_string(lara_first_value(dict, @[@"bundleID", @"bundleId"]));
+    if (rowID > 0 && rowID != adamID) return nil;
+    if (rowID <= 0 && bundleID.length && rowBundleID.length && ![rowBundleID isEqualToString:bundleID]) return nil;
+    if (rowID <= 0 && !rowBundleID.length && !dict) return nil;
+    id rawParameters = lara_value(row, @"cleanedRedownloadParams");
+    if (!rawParameters) rawParameters = lara_value(row, @"redownloadParams");
+    if (!rawParameters && dict) rawParameters = lara_first_value(dict, @[@"cleanedRedownloadParams", @"redownloadParams"]);
+    NSDictionary *parameters = lara_parse_redownload_parameters(rawParameters);
+    id owner = lara_value(row, @"purchaserDSID");
+    if (!owner && dict) owner = lara_first_value(dict, @[@"purchaserDSID", @"ownerAccountDSID"]);
+    long long ownerDSID = lara_long_long(owner);
+    id capabilities = lara_value(row, @"requiredCapabilities");
+    if (!capabilities && dict) capabilities = lara_first_value(dict, @[@"requiredCapabilities", @"required_capabilities"]);
+    if (![capabilities isKindOfClass:[NSArray class]]) capabilities = nil;
+    NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+    entry[@"adamID"] = @(adamID);
+    if (rowBundleID.length) entry[@"bundleID"] = rowBundleID;
+    if (parameters.count) entry[@"redownloadParameters"] = parameters;
+    if (ownerDSID > 0) entry[@"ownerAccountDSID"] = @(ownerDSID);
+    if (capabilities) entry[@"requiredCapabilities"] = capabilities;
+    return entry;
+}
+
+static NSArray *lara_history_rows(id results)
+{
+    if ([results isKindOfClass:[NSArray class]]) return results;
+    if ([results isKindOfClass:[NSSet class]]) return [(NSSet *)results allObjects];
+    if ([results isKindOfClass:[NSDictionary class]]) {
+        id nested = lara_first_value(results, @[@"apps", @"items", @"results", @"purchases"]);
+        if ([nested isKindOfClass:[NSArray class]]) return nested;
+        return @[results];
+    }
+    if (results) return @[results];
+    return @[];
+}
+
+static void lara_query_purchased_entry(long long adamID, NSString *bundleID, void (^completion)(NSDictionary *entry, NSError *error))
+{
+    lara_load_store();
+    Class queryClass = NSClassFromString(@"ASDPurchaseHistoryQuery");
+    Class historyClass = NSClassFromString(@"ASDPurchaseHistory");
+    NSNumber *dsid = lara_active_dsid();
+    if (!dsid) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, lara_error(10, @"No active App Store account. Sign in to the App Store in Settings."));
+        });
+        return;
+    }
+    if (!queryClass || !historyClass) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, lara_error(11, @"App Store purchase history is unavailable on this device."));
+        });
+        return;
+    }
+    id query = [[queryClass alloc] init];
+    @try {
+        [query setValue:dsid forKey:@"accountID"];
+    } @catch (__unused NSException *exception) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, lara_error(12, @"Could not prepare the App Store purchase history query."));
+        });
+        return;
+    }
+    id service = lara_msg0((id)historyClass, @"sharedInstance");
+    SEL executeSelector = NSSelectorFromString(@"executeQuery:withResultHandler:");
+    if (!service || ![service respondsToSelector:executeSelector]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, lara_error(13, @"App Store purchase history service is unavailable."));
+        });
+        return;
+    }
+    NSObject *token = [NSObject new];
+    __block BOOL finished = NO;
+    __block BOOL queryStarted = NO;
+    void (^finish)(NSDictionary *, NSError *) = ^(NSDictionary *entry, NSError *error) {
+        @synchronized(token) {
+            if (finished) return;
+            finished = YES;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(entry, error);
+        });
+    };
+    void (^processResults)(id, id) = ^(id results, id errorObject) {
+        NSArray *rows = lara_history_rows(results);
+        NSDictionary *best = nil;
+        for (id row in rows) {
+            NSDictionary *entry = lara_entry_from_history_row(row, adamID, bundleID);
+            if (!entry) continue;
+            if (!best || (!best[@"redownloadParameters"] && entry[@"redownloadParameters"])) {
+                best = entry;
+            }
+            if (best[@"redownloadParameters"]) break;
+        }
+        if (best) {
+            finish(best, nil);
+            return;
+        }
+        NSError *error = [errorObject isKindOfClass:[NSError class]] ? (NSError *)errorObject : nil;
+        finish(nil, error ?: lara_error(14, @"This app is not in the active App Store account's purchase history."));
+    };
+    void (^startQuery)(void) = ^{
+        @synchronized(token) {
+            if (finished || queryStarted) return;
+            queryStarted = YES;
+        }
+        void (^resultHandler)(id, id) = ^(id results, id errorObject) {
+            processResults(results, errorObject);
+        };
+        @try {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(service, executeSelector, query, resultHandler);
+        } @catch (NSException *exception) {
+            finish(nil, lara_error(15, exception.reason ?: @"Purchase history query failed."));
+        }
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        finish(nil, lara_error(16, @"Timed out reading App Store purchase history."));
+    });
+    SEL updateSelector = NSSelectorFromString(@"updateForAccountID:withCompletionHandler:");
+    if ([service respondsToSelector:updateSelector]) {
+        void (^updateHandler)(id) = ^(id errorObject) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                startQuery();
+            });
+        };
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(service, updateSelector, dsid, updateHandler);
+            } @catch (__unused NSException *exception) {
+                startQuery();
+            }
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            startQuery();
+        });
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            startQuery();
+        });
+    }
+}
+
+static BOOL lara_try_storekit_ui(long long adamID, long long externalVersionID, NSString *bundleID, NSString *buyParameters, NSDictionary *entry, id activeAccount, BOOL installed, void (^completion)(NSError *error))
+{
+    lara_load_storekit_ui();
+    Class offerClass = NSClassFromString(@"SKUIItemOffer");
+    Class itemClass = NSClassFromString(@"SKUIItem");
+    Class centerClass = NSClassFromString(@"SKUIItemStateCenter");
+    Class contextClass = NSClassFromString(@"SKUIClientContext");
+    if (!offerClass || !itemClass || !centerClass || !contextClass) {
+        lara_log(@"StoreKitUI classes unavailable");
+        return NO;
+    }
+    id offer = nil;
+    id item = nil;
+    id center = nil;
+    id purchases = nil;
+    @try {
+        offer = lara_msg1((id)[offerClass alloc], @"initWithLookupDictionary:", @{@"buyParams": buyParameters});
+        item = lara_msg1((id)[itemClass alloc], @"initWithLookupDictionary:", @{@"id": @(adamID)});
+        if (!offer || !item) {
+            lara_log(@"StoreKitUI offer/item creation failed");
+            return NO;
+        }
+        lara_set_object(item, @"setItemIdentifier:", @(adamID));
+        lara_set_value(item, @"_itemIdentifier", @(adamID));
+        lara_set_value(item, @"_itemOffer", offer);
+        lara_set_value(item, @"_itemKindString", @"iosSoftware");
+        lara_set_value(item, @"_versionIdentifier", @(externalVersionID));
+        center = lara_msg0((id)centerClass, @"defaultCenter");
+        if (!center) {
+            lara_log(@"StoreKitUI state center unavailable");
+            return NO;
+        }
+        purchases = lara_msg1(center, @"_newPurchasesWithItems:", @[item]);
+        if (![purchases isKindOfClass:[NSArray class]] || [(NSArray *)purchases count] == 0) {
+            lara_log(@"StoreKitUI created no purchases");
+            return NO;
+        }
+        id accountIdentifier = lara_first_value(activeAccount, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]);
+        NSNumber *ownerDSID = entry[@"ownerAccountDSID"];
+        NSArray *capabilities = entry[@"requiredCapabilities"];
+        BOOL usesLocalRedownload = [entry[@"redownloadParameters"] isKindOfClass:[NSDictionary class]] && [(NSDictionary *)entry[@"redownloadParameters"] count] > 0;
+        id requestProperties = nil;
+        for (id purchase in (NSArray *)purchases) {
+            requestProperties = lara_capture_request_properties(purchase, 0);
+            if (requestProperties) break;
+        }
+        for (id purchase in (NSArray *)purchases) {
+            lara_set_bool(purchase, @"setCreatesDownloads:", YES);
+            lara_set_bool(purchase, @"setCreatesInstallJobs:", YES);
+            lara_set_bool(purchase, @"setCreatesJobs:", YES);
+            lara_set_bool(purchase, @"setBackgroundPurchase:", YES);
+            if (accountIdentifier) lara_set_object(purchase, @"setAccountIdentifier:", accountIdentifier);
+            if (usesLocalRedownload) lara_set_bool(purchase, @"setIsRedownload:", YES);
+            lara_set_object(purchase, @"setItemID:", @(adamID));
+            lara_set_object(purchase, @"setBundleID:", bundleID);
+            if ([capabilities isKindOfClass:[NSArray class]]) lara_set_object(purchase, @"setRequiredCapabilities:", capabilities);
+            if ([ownerDSID longLongValue] > 0) lara_set_object(purchase, @"setOwnerAccountDSID:", ownerDSID);
+            if (requestProperties) lara_set_object(purchase, @"setRequestProperties:", requestProperties);
+            lara_set_bool(purchase, @"setUsesLocalRedownloadParametersIfPossible:", usesLocalRedownload);
+        }
+        SEL performSelector = NSSelectorFromString(@"_performPurchases:hasBundlePurchase:withClientContext:completionBlock:");
+        if (![center respondsToSelector:performSelector]) {
+            lara_log(@"StoreKitUI _performPurchases unavailable");
+            return NO;
+        }
+        id context = lara_msg0((id)contextClass, @"defaultContext");
+        NSObject *token = [NSObject new];
+        __block BOOL finished = NO;
+        void (^finish)(NSError *) = ^(NSError *error) {
+            @synchronized(token) {
+                if (finished) return;
+                finished = YES;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(error);
+            });
+        };
+        void (^done)(void) = ^{
+            lara_log(@"StoreKitUI purchase completion fired");
+            finish(nil);
+        };
+        lara_retain_object(center);
+        lara_retain_object(purchases);
+        lara_retain_object(item);
+        lara_retain_object(offer);
+        lara_log(@"starting StoreKitUI purchase adamID=%lld externalID=%lld bundleID=%@ params=%lu owner=%lld local=%d", adamID, externalVersionID, bundleID, (unsigned long)[(NSArray *)purchases count], [ownerDSID longLongValue], usesLocalRedownload);
+        ((void (*)(id, SEL, id, BOOL, id, id))objc_msgSend)(center, performSelector, purchases, NO, context, done);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            @synchronized(token) {
+                if (finished) return;
+                finished = YES;
+            }
+            lara_log(@"StoreKitUI purchase callback timed out; request may still be active");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(nil);
+            });
+        });
+        return YES;
+    } @catch (NSException *exception) {
+        lara_log(@"StoreKitUI purchase exception: %@", exception.reason ?: @"unknown");
+        return NO;
+    }
+}
+
+static BOOL lara_try_store_services(long long adamID, long long externalVersionID, NSString *bundleID, NSString *buyParameters, NSDictionary *entry, id activeAccount, BOOL installed, void (^completion)(NSError *error))
+{
+    lara_load_store();
+    Class purchaseClass = NSClassFromString(@"SSPurchase");
+    Class requestClass = NSClassFromString(@"SSPurchaseRequest");
+    if (!purchaseClass || !requestClass) {
+        lara_log(@"StoreServices purchase classes unavailable");
+        return NO;
+    }
+    @try {
+        id purchase = [[purchaseClass alloc] init];
+        if (!purchase) return NO;
+        lara_set_object(purchase, @"setBuyParameters:", buyParameters);
+        lara_set_bool(purchase, @"setCreatesDownloads:", YES);
+        lara_set_bool(purchase, @"setCreatesInstallJobs:", YES);
+        lara_set_bool(purchase, @"setCreatesJobs:", YES);
+        lara_set_bool(purchase, @"setBackgroundPurchase:", YES);
+        NSNumber *ownerDSID = entry[@"ownerAccountDSID"];
+        NSArray *capabilities = entry[@"requiredCapabilities"];
+        BOOL usesLocalRedownload = [entry[@"redownloadParameters"] isKindOfClass:[NSDictionary class]] && [(NSDictionary *)entry[@"redownloadParameters"] count] > 0;
+        if (usesLocalRedownload) lara_set_bool(purchase, @"setIsRedownload:", YES);
+        lara_set_object(purchase, @"setItemID:", @(adamID));
+        lara_set_object(purchase, @"setBundleID:", bundleID);
+        if ([capabilities isKindOfClass:[NSArray class]]) lara_set_object(purchase, @"setRequiredCapabilities:", capabilities);
+        if ([ownerDSID longLongValue] > 0) lara_set_object(purchase, @"setOwnerAccountDSID:", ownerDSID);
+        lara_set_bool(purchase, @"setUsesLocalRedownloadParametersIfPossible:", usesLocalRedownload);
+        id accountIdentifier = lara_first_value(activeAccount, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]);
+        if (accountIdentifier) lara_set_object(purchase, @"setAccountIdentifier:", accountIdentifier);
+        id request = lara_msg1((id)[requestClass alloc], @"initWithPurchases:", @[purchase]);
+        if (!request) return NO;
+        lara_set_bool(request, @"setCreatesDownloads:", YES);
+        lara_set_bool(request, @"setCreatesJobs:", YES);
+        lara_set_bool(request, @"setShouldValidatePurchases:", NO);
+        SEL startSelector = NSSelectorFromString(@"startWithPurchaseResponseBlock:completionBlock:");
+        NSObject *token = [NSObject new];
+        __block BOOL finished = NO;
+        __block BOOL gotResponse = NO;
+        void (^finish)(NSError *) = ^(NSError *error) {
+            @synchronized(token) {
+                if (finished) return;
+                finished = YES;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(error);
+            });
+        };
+        lara_retain_object(request);
+        lara_retain_object(purchase);
+        if ([request respondsToSelector:startSelector]) {
+            void (^responseBlock)(id) = ^(id response) {
+                @synchronized(token) {
+                    if (gotResponse) return;
+                    gotResponse = YES;
+                }
+                id errorObject = lara_value(response, @"error");
+                if (!errorObject && [response isKindOfClass:[NSError class]]) errorObject = response;
+                NSError *error = [errorObject isKindOfClass:[NSError class]] ? (NSError *)errorObject : nil;
+                if (error) {
+                    NSString *description = error.localizedDescription ?: @"";
+                    if ([description rangeOfString:@"Download an older version" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                        lara_log(@"StoreServices historical-version offer returned compatibility notice");
+                        finish(nil);
+                    } else {
+                        lara_log(@"StoreServices purchase response error: %@", description);
+                        finish(error);
+                    }
+                } else {
+                    lara_log(@"StoreServices purchase response accepted");
+                    finish(nil);
+                }
+            };
+            void (^completionBlock)(void) = ^{
+                BOOL responded;
+                @synchronized(token) {
+                    responded = gotResponse;
+                }
+                if (!responded) {
+                    lara_log(@"StoreServices request finished without response");
+                    finish(lara_error(21, @"The App Store request finished without a response."));
+                }
+            };
+            lara_log(@"starting StoreServices purchase adamID=%lld externalID=%lld bundleID=%@ local=%d owner=%lld", adamID, externalVersionID, bundleID, usesLocalRedownload, [ownerDSID longLongValue]);
+            ((void (*)(id, SEL, id, id))objc_msgSend)(request, startSelector, responseBlock, completionBlock);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                finish(lara_error(22, @"Timed out waiting for the App Store purchase response."));
+            });
+            return YES;
+        }
+        SEL startCompletionSelector = NSSelectorFromString(@"startWithCompletionBlock:");
+        if ([request respondsToSelector:startCompletionSelector]) {
+            void (^completionBlock)(id) = ^(id response) {
+                id errorObject = lara_value(response, @"error");
+                if (!errorObject && [response isKindOfClass:[NSError class]]) errorObject = response;
+                NSError *error = [errorObject isKindOfClass:[NSError class]] ? (NSError *)errorObject : nil;
+                finish(error);
+            };
+            lara_log(@"starting StoreServices purchase adamID=%lld externalID=%lld bundleID=%@ local=%d owner=%lld", adamID, externalVersionID, bundleID, usesLocalRedownload, [ownerDSID longLongValue]);
+            ((void (*)(id, SEL, id))objc_msgSend)(request, startCompletionSelector, completionBlock);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                finish(lara_error(22, @"Timed out waiting for the App Store purchase response."));
+            });
+            return YES;
+        }
+        lara_log(@"StoreServices purchase request has no start selector");
+        return NO;
+    } @catch (NSException *exception) {
+        lara_log(@"StoreServices purchase exception: %@", exception.reason ?: @"unknown");
+        return NO;
+    }
+}
+
+@implementation LaraAppDowngrade
+
++ (void)setLogHandler:(void (^)(NSString *))handler
+{
+    @synchronized([LaraAppDowngrade class]) {
+        lara_log_handler = [handler copy];
+    }
+}
+
++ (void)loadInstalledAppsWithCompletion:(void (^)(NSArray<LaraDowngradeApp *> *))completion
+{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        lara_load_ls();
+        NSMutableDictionary<NSString *, LaraDowngradeApp *> *apps = [NSMutableDictionary dictionary];
+        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+        id workspace = lara_msg0((id)workspaceClass, @"defaultWorkspace");
+        SEL enumerateSelector = NSSelectorFromString(@"enumerateApplicationsOfType:block:");
+        if (workspace && [workspace respondsToSelector:enumerateSelector]) {
+            void (^block)(id) = ^(id proxy) {
+                @try {
+                    if (lara_bool(lara_value(proxy, @"isPlaceholder"))) return;
+                    NSString *bundleID = lara_string(lara_value(proxy, @"bundleIdentifier"));
+                    if (!bundleID.length) return;
+                    if ([bundleID hasPrefix:@"com.apple."]) return;
+                    NSURL *bundleURL = lara_value(proxy, @"bundleURL");
+                    NSString *bundlePath = [bundleURL isKindOfClass:[NSURL class]] ? [(NSURL *)bundleURL path] : nil;
+                    if (!bundlePath.length) bundlePath = lara_string(lara_value(proxy, @"bundlePath"));
+                    NSDictionary *info = bundlePath.length ? [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"Info.plist"]] : nil;
+                    if (![info isKindOfClass:[NSDictionary class]]) info = nil;
+                    NSDictionary *metadata = bundlePath.length ? [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"iTunesMetadata.plist"]] : nil;
+                    if (![metadata isKindOfClass:[NSDictionary class]]) metadata = nil;
+                    NSString *name = lara_string(lara_value(proxy, @"localizedName"));
+                    if (!name.length) name = lara_string(info[@"CFBundleDisplayName"]) ?: lara_string(info[@"CFBundleName"]) ?: bundleID;
+                    NSString *version = lara_string(lara_value(proxy, @"shortVersionString"));
+                    if (!version.length) version = lara_string(info[@"CFBundleShortVersionString"]) ?: @"";
+                    NSString *build = lara_string(lara_value(proxy, @"bundleVersion"));
+                    if (!build.length) build = lara_string(info[@"CFBundleVersion"]) ?: @"";
+                    long long adamID = lara_long_long(lara_value(proxy, @"itemID"));
+                    if (adamID <= 0) adamID = lara_long_long(lara_first_value(metadata, @[@"itemId", @"itemID", @"adamId"]));
+                    long long externalID = lara_long_long(lara_value(proxy, @"externalVersionIdentifier"));
+                    if (externalID <= 0) externalID = lara_long_long(lara_first_value(metadata, @[@"softwareVersionExternalIdentifier", @"externalVersionIdentifier"]));
+                    LaraDowngradeApp *app = [LaraDowngradeApp new];
+                    app.bundleID = bundleID;
+                    app.name = name;
+                    app.version = version;
+                    app.build = build;
+                    app.adamID = adamID;
+                    app.externalVersionID = externalID;
+                    app.bundlePath = bundlePath ?: @"";
+                    if (bundlePath.length && info) app.icon = lara_icon_from_bundle(bundlePath, info);
+                    if (!apps[bundleID]) apps[bundleID] = app;
+                } @catch (__unused NSException *exception) {
+                }
+            };
+            ((void (*)(id, SEL, NSUInteger, id))objc_msgSend)(workspace, enumerateSelector, 0, block);
+        }
+        if (apps.count == 0) {
+            for (LaraDowngradeApp *app in lara_scan_bundle_apps()) {
+                if (app.bundleID.length && !apps[app.bundleID]) apps[app.bundleID] = app;
+            }
+        }
+        NSArray<LaraDowngradeApp *> *sorted = [apps.allValues sortedArrayUsingComparator:^NSComparisonResult(LaraDowngradeApp *a, LaraDowngradeApp *b) {
+            NSComparisonResult result = [a.name localizedCaseInsensitiveCompare:b.name];
+            if (result == NSOrderedSame) return [a.bundleID compare:b.bundleID];
+            return result;
+        }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SEL iconSelector = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:format:scale:");
+            if ([[UIImage class] respondsToSelector:iconSelector]) {
+                for (LaraDowngradeApp *app in sorted) {
+                    @try {
+                        UIImage *image = ((id (*)(id, SEL, NSString *, int, CGFloat))objc_msgSend)([UIImage class], iconSelector, app.bundleID, 2, UIScreen.mainScreen.scale);
+                        if (image) app.icon = image;
+                    } @catch (__unused NSException *exception) {
+                    }
+                }
+            }
+            completion(sorted);
+        });
+    });
+}
+
++ (void)lookupAdamIDForBundleID:(NSString *)bundleID completion:(void (^)(long long, NSError *))completion
+{
+    if (!bundleID.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(0, lara_error(30, @"Missing bundle identifier."));
+        });
+        return;
+    }
+    NSString *encoded = [bundleID stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: bundleID;
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&limit=1&media=software", encoded]];
+    lara_fetch_json(url, ^(id json, NSError *error) {
+        NSArray *results = [json isKindOfClass:[NSDictionary class]] && [json[@"results"] isKindOfClass:[NSArray class]] ? json[@"results"] : nil;
+        NSDictionary *app = results.count ? results[0] : nil;
+        long long adamID = [app isKindOfClass:[NSDictionary class]] ? lara_long_long(lara_first_value(app, @[@"trackId", @"collectionId"])) : 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (adamID > 0) {
+                completion(adamID, nil);
+            } else {
+                completion(0, error ?: lara_error(31, @"Could not find this app on the App Store."));
+            }
+        });
+    });
+}
+
++ (void)lookupAppInfoForAdamID:(long long)adamID completion:(void (^)(NSString *, NSString *, NSError *))completion
+{
+    if (adamID <= 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, nil, lara_error(32, @"Invalid App Store ID."));
+        });
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?id=%lld&limit=1&media=software", adamID]];
+    lara_fetch_json(url, ^(id json, NSError *error) {
+        NSArray *results = [json isKindOfClass:[NSDictionary class]] && [json[@"results"] isKindOfClass:[NSArray class]] ? json[@"results"] : nil;
+        NSDictionary *app = results.count ? results[0] : nil;
+        NSString *bundleID = [app isKindOfClass:[NSDictionary class]] ? lara_string(app[@"bundleId"]) : nil;
+        NSString *name = [app isKindOfClass:[NSDictionary class]] ? (lara_string(app[@"trackName"]) ?: lara_string(app[@"trackCensoredName"])) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (bundleID.length) {
+                completion(bundleID, name ?: bundleID, nil);
+            } else {
+                completion(nil, nil, error ?: lara_error(33, @"Could not find this app on the App Store."));
+            }
+        });
+    });
+}
+
++ (void)fetchVersionsForAdamID:(long long)adamID completion:(void (^)(NSArray<LaraDowngradeVersion *> *, NSError *))completion
+{
+    if (adamID <= 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, lara_error(40, @"Invalid App Store ID."));
+        });
+        return;
+    }
+    NSURL *bilinURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://apis.bilin.eu.org/history/%lld", adamID]];
+    lara_fetch_json(bilinURL, ^(id json, NSError *firstError) {
+        NSArray<LaraDowngradeVersion *> *versions = lara_parse_versions(json);
+        if (versions.count > 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(versions, nil);
+            });
+            return;
+        }
+        NSURL *timbrdURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.timbrd.com/apple/app-version/index.php?id=%lld", adamID]];
+        lara_fetch_json(timbrdURL, ^(id json2, NSError *secondError) {
+            NSArray<LaraDowngradeVersion *> *versions2 = lara_parse_versions(json2);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (versions2.count > 0) {
+                    completion(versions2, nil);
+                } else {
+                    completion(nil, secondError ?: firstError ?: lara_error(41, @"No version history found for this app."));
+                }
+            });
+        });
+    });
+}
+
++ (void)installedVersionForBundleID:(NSString *)bundleID completion:(void (^)(NSString *, long long, BOOL))completion
+{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        id proxy = lara_application_proxy(bundleID);
+        BOOL installed = proxy ? lara_bool(lara_value(proxy, @"isInstalled")) : NO;
+        if (proxy && !lara_bool(lara_value(proxy, @"isPlaceholder"))) {
+            if (lara_value(proxy, @"bundleIdentifier")) installed = YES;
+        }
+        NSString *version = proxy ? lara_string(lara_value(proxy, @"shortVersionString")) : nil;
+        long long externalID = proxy ? lara_long_long(lara_value(proxy, @"externalVersionIdentifier")) : 0;
+        NSString *bundlePath = nil;
+        NSURL *bundleURL = proxy ? lara_value(proxy, @"bundleURL") : nil;
+        if ([bundleURL isKindOfClass:[NSURL class]]) bundlePath = [(NSURL *)bundleURL path];
+        if (bundlePath.length) {
+            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"Info.plist"]];
+            NSDictionary *metadata = [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"iTunesMetadata.plist"]];
+            if ([info isKindOfClass:[NSDictionary class]]) {
+                NSString *infoVersion = lara_string(info[@"CFBundleShortVersionString"]);
+                if (infoVersion.length) version = infoVersion;
+                installed = YES;
+            }
+            if ([metadata isKindOfClass:[NSDictionary class]]) {
+                long long metadataID = lara_long_long(lara_first_value(metadata, @[@"softwareVersionExternalIdentifier", @"externalVersionIdentifier"]));
+                if (metadataID > 0) externalID = metadataID;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(version ?: @"", externalID, installed);
+        });
+    });
+}
+
++ (void)downgradeAppWithAdamID:(long long)adamID externalVersionID:(long long)externalVersionID bundleID:(NSString *)bundleID completion:(void (^)(NSError *))completion
+{
+    if (adamID <= 0 || externalVersionID <= 0 || !bundleID.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(lara_error(50, @"Missing App Store or app identifiers."));
+        });
+        return;
+    }
+    lara_log(@"starting downgrade request adamID=%lld externalID=%lld bundleID=%@", adamID, externalVersionID, bundleID);
+    lara_query_purchased_entry(adamID, bundleID, ^(NSDictionary *entry, NSError *historyError) {
+        lara_load_store();
+        id activeAccount = lara_active_store_account();
+        if (!activeAccount) {
+            completion(lara_error(51, @"No active App Store account. Sign in to the App Store in Settings."));
+            return;
+        }
+        id proxy = lara_application_proxy(bundleID);
+        BOOL installed = proxy ? lara_bool(lara_value(proxy, @"isInstalled")) : NO;
+        NSDictionary *redownloadParameters = [entry[@"redownloadParameters"] isKindOfClass:[NSDictionary class]] ? entry[@"redownloadParameters"] : @{};
+        if (entry) {
+            lara_log(@"purchase history entry found params=%lu owner=%lld", (unsigned long)redownloadParameters.count, [entry[@"ownerAccountDSID"] longLongValue]);
+        } else {
+            lara_log(@"purchase history entry unavailable (%@); using fallback parameters", historyError.localizedDescription ?: @"unknown");
+        }
+        NSString *buyParameters = lara_build_buy_parameters(adamID, externalVersionID, redownloadParameters, installed);
+        lara_log(@"buy parameters ready length=%lu installed=%d", (unsigned long)buyParameters.length, installed);
+        BOOL storeKitStarted = lara_try_storekit_ui(adamID, externalVersionID, bundleID, buyParameters, entry ?: @{}, activeAccount, installed, completion);
+        if (storeKitStarted) return;
+        BOOL storeServicesStarted = lara_try_store_services(adamID, externalVersionID, bundleID, buyParameters, entry ?: @{}, activeAccount, installed, completion);
+        if (storeServicesStarted) return;
+        completion(lara_error(52, @"The App Store installation APIs are unavailable on this iOS version."));
+    });
+}
+
+@end
