@@ -22,14 +22,32 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *date;
 @end
 
+@interface LaraStoreAccount : NSObject
+@property (nonatomic, copy) NSString *appleID;
+@property (nonatomic, copy) NSString *displayName;
+@property (nonatomic, copy) NSString *storeFront;
+@end
+
 @interface LaraAppDowngrade : NSObject
 + (void)setLogHandler:(void (^ _Nullable)(NSString *message))handler;
 + (void)loadInstalledAppsWithCompletion:(void (^)(NSArray<LaraDowngradeApp *> *apps))completion;
 + (void)lookupAdamIDForBundleID:(NSString *)bundleID completion:(void (^)(long long adamID, NSError * _Nullable error))completion;
 + (void)lookupAppInfoForAdamID:(long long)adamID completion:(void (^)(NSString * _Nullable bundleID, NSString * _Nullable name, NSError * _Nullable error))completion;
 + (void)fetchVersionsForAdamID:(long long)adamID completion:(void (^)(NSArray<LaraDowngradeVersion *> * _Nullable versions, NSError * _Nullable error))completion;
-+ (void)downgradeAppWithAdamID:(long long)adamID externalVersionID:(long long)externalVersionID bundleID:(NSString *)bundleID completion:(void (^)(NSError * _Nullable error))completion;
 + (void)installedVersionForBundleID:(NSString *)bundleID completion:(void (^)(NSString * _Nullable version, long long externalVersionID, BOOL installed))completion;
++ (void)currentAccountWithCompletion:(void (^)(LaraStoreAccount * _Nullable account))completion;
++ (void)signInWithAppleID:(NSString *)appleID
+                 password:(NSString *)password
+                     code:(NSString *)code
+                 progress:(void (^ _Nullable)(NSString *message))progress
+               completion:(void (^)(LaraStoreAccount * _Nullable account, NSError * _Nullable error))completion;
++ (void)signOut;
++ (void)downgradeAppWithAdamID:(long long)adamID
+             externalVersionID:(long long)externalVersionID
+                     bundleID:(NSString *)bundleID
+                     progress:(void (^ _Nullable)(NSString *message))progress
+                   completion:(void (^)(NSError * _Nullable error))completion;
++ (void)downgradeAppWithAdamID:(long long)adamID externalVersionID:(long long)externalVersionID bundleID:(NSString *)bundleID completion:(void (^)(NSError * _Nullable error))completion;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -78,6 +78,12 @@ private func downgradeFormatSize(_ bytes: UInt64) -> String {
     return ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
 }
 
+struct DowngradeAccountItem: Equatable {
+    let appleID: String
+    let displayName: String
+    let storeFront: String
+}
+
 struct AppDowngradeView: View {
     @ObservedObject private var mgr = laramgr.shared
     @State private var apps: [DowngradeAppItem] = []
@@ -87,6 +93,13 @@ struct AppDowngradeView: View {
     @State private var linkInput = ""
     @State private var resolvingLink = false
     @State private var manualApp: DowngradeAppItem?
+    @State private var account: DowngradeAccountItem?
+    @State private var appleID = ""
+    @State private var password = ""
+    @State private var code = ""
+    @State private var signingIn = false
+    @State private var loginError: String?
+    @State private var loginMessage: String?
 
     private var filteredApps: [DowngradeAppItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,6 +121,69 @@ struct AppDowngradeView: View {
             }
 
             Section {
+                if let account {
+                    HStack(spacing: 10) {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.title2)
+                            .foregroundColor(.accentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(account.displayName.isEmpty ? account.appleID : account.displayName)
+                                .font(.headline)
+                            Text(account.appleID)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                            if !account.storeFront.isEmpty {
+                                Text("Storefront \(account.storeFront)")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button("Sign Out") {
+                            signOut()
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundColor(.red)
+                    }
+                } else {
+                    TextField("Apple ID", text: $appleID)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.emailAddress)
+                    SecureField("Password", text: $password)
+                    HStack {
+                        TextField("2FA Code (if asked)", text: $code)
+                            .keyboardType(.numberPad)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if signingIn {
+                            ProgressView()
+                        } else {
+                            Button("Sign In") {
+                                signIn()
+                            }
+                            .disabled(appleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+                        }
+                    }
+                    if let loginMessage {
+                        Text(loginMessage)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    if let loginError {
+                        Text(loginError)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
+                }
+            } header: {
+                HeaderLabel(text: "Apple Account", icon: "person.crop.circle")
+            } footer: {
+                Text(account == nil ? "Sign in with the Apple ID that owns the app. If Apple asks for verification, enter the 6-digit code and tap Sign In again." : "Downgrades download the selected version from Apple using this account.")
+            }
+
+            Section {
                 HStack(spacing: 8) {
                     TextField("App Store link or numeric ID", text: $linkInput)
                         .textInputAutocapitalization(.never)
@@ -125,7 +201,7 @@ struct AppDowngradeView: View {
             } header: {
                 HeaderLabel(text: "App Store Link or ID", icon: "link")
             } footer: {
-                Text("You can also pick an installed app below. Downgrades use the App Store account signed in on this device.")
+                Text("You can also pick an installed app below.")
             }
 
             if let errorMsg {
@@ -172,6 +248,7 @@ struct AppDowngradeView: View {
                     laramgr.shared.logmsg("(downgrade) \(message)")
                 }
             }
+            refreshAccount()
             if mgr.sbxready {
                 loadApps()
             }
@@ -196,6 +273,53 @@ struct AppDowngradeView: View {
                     }
             }
         }
+    }
+
+    private func refreshAccount() {
+        LaraAppDowngrade.currentAccount { account in
+            DispatchQueue.main.async {
+                self.account = account.map { DowngradeAccountItem(appleID: $0.appleID, displayName: $0.displayName, storeFront: $0.storeFront) }
+                if let account = self.account, self.appleID.isEmpty {
+                    self.appleID = account.appleID
+                }
+            }
+        }
+    }
+
+    private func signIn() {
+        let id = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let codeValue = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !password.isEmpty, !signingIn else { return }
+        signingIn = true
+        loginError = nil
+        loginMessage = L("Signing in...")
+        LaraAppDowngrade.signIn(withAppleID: id, password: password, code: codeValue, progress: { message in
+            DispatchQueue.main.async {
+                self.loginMessage = message
+            }
+        }, completion: { account, error in
+            DispatchQueue.main.async {
+                self.signingIn = false
+                if let account {
+                    self.account = DowngradeAccountItem(appleID: account.appleID, displayName: account.displayName, storeFront: account.storeFront)
+                    self.password = ""
+                    self.code = ""
+                    self.loginError = nil
+                    self.loginMessage = L("Signed in.")
+                } else {
+                    self.loginError = error?.localizedDescription ?? L("Sign in failed.")
+                    self.loginMessage = nil
+                }
+            }
+        })
+    }
+
+    private func signOut() {
+        LaraAppDowngrade.signOut()
+        account = nil
+        loginError = nil
+        loginMessage = nil
+        code = ""
     }
 
     private func loadApps() {
@@ -412,13 +536,17 @@ final class AppDowngradeDetailModel: ObservableObject {
     func startDowngrade(_ version: DowngradeVersionItem) {
         guard !busy, !waiting else { return }
         installError = nil
-        status = nil
+        status = L("Starting...")
         busy = true
         targetVersion = version
         let aid = adamID
         let eid = version.externalVersionID
         let bid = bundleID
-        LaraAppDowngrade.downgradeApp(withAdamID: aid, externalVersionID: eid, bundleID: bid) { [weak self] error in
+        LaraAppDowngrade.downgradeApp(withAdamID: aid, externalVersionID: eid, bundleID: bid, progress: { [weak self] message in
+            DispatchQueue.main.async {
+                self?.status = message
+            }
+        }, completion: { [weak self] error in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.busy = false
@@ -428,11 +556,11 @@ final class AppDowngradeDetailModel: ObservableObject {
                 } else {
                     self.waiting = true
                     self.waitStart = Date()
-                    self.status = LF("Request accepted. App Store is downloading version %@…", version.displayVersion)
+                    self.status = LF("Install prompted for version %@. Confirm the system prompt and keep lara open.", version.displayVersion)
                     self.beginPolling()
                 }
             }
-        }
+        })
     }
 
     private func beginPolling() {
@@ -602,7 +730,7 @@ struct AppDowngradeDetailView: View {
             } header: {
                 HeaderLabel(text: "Versions", icon: "clock.arrow.circlepath")
             } footer: {
-                Text("Choose a version to ask the App Store to install it over the current app. Keep lara open while the request is sent; the download continues in the background.")
+                Text("Choose a version to download it from Apple and install it over the current app. Keep lara open during the download and installation.")
             }
         }
         .navigationTitle("Downgrade")
