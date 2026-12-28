@@ -49,8 +49,13 @@ static void lara_load_framework(NSString *path)
     });
     @synchronized(loaded) {
         if ([loaded containsObject:path]) return;
-        if (dlopen(path.UTF8String, RTLD_LAZY | RTLD_GLOBAL)) {
+        void *handle = dlopen(path.UTF8String, RTLD_LAZY | RTLD_GLOBAL);
+        if (handle) {
             [loaded addObject:path];
+            lara_log(@"loaded framework %@", [path lastPathComponent]);
+        } else {
+            const char *error = dlerror();
+            lara_log(@"failed to load %@: %s", [path lastPathComponent], error ?: "unknown");
         }
     }
 }
@@ -65,7 +70,10 @@ static void lara_load_store(void)
 {
     lara_load_ls();
     lara_load_framework(@"/System/Library/PrivateFrameworks/StoreServices.framework/StoreServices");
+    lara_load_framework(@"/System/Library/PrivateFrameworks/StoreKitUI.framework/StoreKitUI");
     lara_load_framework(@"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/AppStoreDaemon");
+    lara_load_framework(@"/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices");
+    lara_load_framework(@"/System/Library/Frameworks/Accounts.framework/Accounts");
 }
 
 static void lara_load_storekit_ui(void)
@@ -115,6 +123,17 @@ static void lara_set_bool(id object, NSString *selectorName, BOOL argument)
     if (![object respondsToSelector:selector]) return;
     @try {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(object, selector, argument);
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+static void lara_perform0(id object, NSString *selectorName)
+{
+    if (!object) return;
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![object respondsToSelector:selector]) return;
+    @try {
+        ((void (*)(id, SEL))objc_msgSend)(object, selector);
     } @catch (__unused NSException *exception) {
     }
 }
@@ -420,20 +439,134 @@ static NSArray<LaraDowngradeVersion *> *lara_parse_versions(id json)
     }];
 }
 
+static BOOL lara_first_bool(id object, NSArray<NSString *> *keys)
+{
+    for (NSString *key in keys) {
+        id value = lara_value(object, key);
+        if (value && ![value isKindOfClass:[NSNull class]]) return lara_bool(value);
+    }
+    return NO;
+}
+
+static NSNumber *lara_dsid_from_account(id account)
+{
+    if (!account) return nil;
+    for (NSString *key in @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier", @"ams_DSID", @"ams_dsid"]) {
+        id value = lara_value(account, key);
+        if ([value isKindOfClass:[NSNumber class]] || [value isKindOfClass:[NSString class]]) {
+            long long dsid = lara_long_long(value);
+            if (dsid > 0) return @(dsid);
+        }
+    }
+    id properties = lara_value(account, @"properties");
+    if ([properties isKindOfClass:[NSDictionary class]]) {
+        for (NSString *key in @[@"dsid", @"DSID", @"uniqueIdentifier", @"accountIdentifier"]) {
+            long long dsid = lara_long_long(properties[key]);
+            if (dsid > 0) return @(dsid);
+        }
+    }
+    for (NSString *key in @[@"dsid", @"DSID", @"uniqueIdentifier"]) {
+        id value = lara_msg1(account, @"accountPropertyForKey:", key);
+        long long dsid = lara_long_long(value);
+        if (dsid > 0) return @(dsid);
+    }
+    return nil;
+}
+
+static id lara_select_store_account(id store)
+{
+    if (!store) return nil;
+    lara_perform0(store, @"reloadAccounts");
+    id active = lara_msg0(store, @"activeAccount");
+    lara_log(@"SSAccountStore activeAccount=%@", active ? NSStringFromClass([active class]) : @"nil");
+    if (active) {
+        NSNumber *dsid = lara_dsid_from_account(active);
+        lara_log(@"SSAccountStore activeAccount dsid=%@", dsid ?: @0);
+        if (dsid) return active;
+    }
+    id accountsObject = lara_msg0(store, @"accounts");
+    NSArray *accounts = [accountsObject isKindOfClass:[NSArray class]] ? accountsObject : nil;
+    lara_log(@"SSAccountStore accounts count=%lu", (unsigned long)accounts.count);
+    id fallback = nil;
+    for (id account in accounts) {
+        NSNumber *dsid = lara_dsid_from_account(account);
+        BOOL activeFlag = lara_first_bool(account, @[@"isActive", @"active"]);
+        BOOL authenticatedFlag = lara_first_bool(account, @[@"isAuthenticated", @"authenticated"]);
+        NSString *name = lara_string(lara_first_value(account, @[@"accountName", @"username"]));
+        lara_log(@"SSAccount candidate class=%@ name=%@ dsid=%@ active=%d auth=%d", NSStringFromClass([account class]), name ?: @"?", dsid ?: @0, activeFlag, authenticatedFlag);
+        if (activeFlag && dsid) return account;
+        if (!fallback && dsid && authenticatedFlag) fallback = account;
+        if (!fallback && dsid) fallback = account;
+    }
+    if (fallback) return fallback;
+    id localAccount = lara_msg0(store, @"localiTunesAccount");
+    if (localAccount && lara_dsid_from_account(localAccount)) return localAccount;
+    return nil;
+}
+
+static id lara_select_ac_account(void)
+{
+    lara_load_framework(@"/System/Library/Frameworks/Accounts.framework/Accounts");
+    Class accountStoreClass = NSClassFromString(@"ACAccountStore");
+    if (!accountStoreClass) {
+        lara_log(@"ACAccountStore class unavailable");
+        return nil;
+    }
+    id accountStore = nil;
+    @try {
+        accountStore = [[accountStoreClass alloc] init];
+    } @catch (__unused NSException *exception) {
+        accountStore = nil;
+    }
+    if (!accountStore) return nil;
+    id account = lara_msg0(accountStore, @"ams_activeiTunesAccount");
+    if (!account) account = lara_msg0(accountStore, @"ic_activeStoreAccount");
+    if (!account) account = lara_msg0(accountStore, @"ams_localiTunesAccount");
+    if (!account) account = lara_msg0(accountStore, @"ams_activeiCloudAccount");
+    if (account) {
+        NSNumber *dsid = lara_dsid_from_account(account);
+        lara_log(@"ACAccountStore active class=%@ dsid=%@", NSStringFromClass([account class]), dsid ?: @0);
+        if (dsid) return account;
+    }
+    for (NSString *selectorName in @[@"ams_iTunesAccounts", @"ic_allStoreAccounts"]) {
+        id list = lara_msg0(accountStore, selectorName);
+        if (![list isKindOfClass:[NSArray class]]) continue;
+        for (id candidate in (NSArray *)list) {
+            NSNumber *dsid = lara_dsid_from_account(candidate);
+            lara_log(@"ACAccount candidate sel=%@ class=%@ dsid=%@", selectorName, NSStringFromClass([candidate class]), dsid ?: @0);
+            if (dsid) return candidate;
+        }
+    }
+    return nil;
+}
+
 static id lara_active_store_account(void)
 {
     lara_load_store();
     Class storeClass = NSClassFromString(@"SSAccountStore");
+    lara_log(@"SSAccountStore class=%@", storeClass ? @"YES" : @"NO");
     id store = lara_msg0((id)storeClass, @"defaultStore");
-    return lara_msg0(store, @"activeAccount");
+    lara_log(@"SSAccountStore defaultStore=%@", store ? NSStringFromClass([store class]) : @"nil");
+    id account = lara_select_store_account(store);
+    if (!account) {
+        account = lara_select_ac_account();
+        if (account) lara_log(@"using ACAccountStore fallback account");
+    }
+    if (account) {
+        NSNumber *dsid = lara_dsid_from_account(account);
+        lara_log(@"resolved store account class=%@ dsid=%@", NSStringFromClass([account class]), dsid ?: @0);
+    } else {
+        lara_log(@"no store account resolved");
+    }
+    return account;
 }
 
 static NSNumber *lara_active_dsid(void)
 {
     id account = lara_active_store_account();
-    long long dsid = lara_long_long(lara_first_value(account, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]));
-    if (dsid <= 0) return nil;
-    return @(dsid);
+    NSNumber *dsid = lara_dsid_from_account(account);
+    if (dsid) return dsid;
+    return nil;
 }
 
 static id lara_application_proxy(NSString *bundleID)
@@ -498,13 +631,9 @@ static void lara_query_purchased_entry(long long adamID, NSString *bundleID, voi
     lara_load_store();
     Class queryClass = NSClassFromString(@"ASDPurchaseHistoryQuery");
     Class historyClass = NSClassFromString(@"ASDPurchaseHistory");
+    lara_log(@"purchase history classes query=%@ history=%@", queryClass ? @"YES" : @"NO", historyClass ? @"YES" : @"NO");
     NSNumber *dsid = lara_active_dsid();
-    if (!dsid) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(nil, lara_error(10, @"No active App Store account. Sign in to the App Store in Settings."));
-        });
-        return;
-    }
+    lara_log(@"purchase history query dsid=%@", dsid ?: @0);
     if (!queryClass || !historyClass) {
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(nil, lara_error(11, @"App Store purchase history is unavailable on this device."));
@@ -512,16 +641,18 @@ static void lara_query_purchased_entry(long long adamID, NSString *bundleID, voi
         return;
     }
     id query = [[queryClass alloc] init];
-    @try {
-        [query setValue:dsid forKey:@"accountID"];
-    } @catch (__unused NSException *exception) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(nil, lara_error(12, @"Could not prepare the App Store purchase history query."));
-        });
-        return;
+    if (dsid) {
+        @try {
+            [query setValue:dsid forKey:@"accountID"];
+        } @catch (__unused NSException *exception) {
+            lara_log(@"purchase history query set accountID failed: %@", exception.reason ?: @"unknown");
+        }
+    } else {
+        lara_log(@"purchase history query proceeding without accountID");
     }
     id service = lara_msg0((id)historyClass, @"sharedInstance");
     SEL executeSelector = NSSelectorFromString(@"executeQuery:withResultHandler:");
+    lara_log(@"purchase history service=%@ execute=%@", service ? NSStringFromClass([service class]) : @"nil", [service respondsToSelector:executeSelector] ? @"YES" : @"NO");
     if (!service || ![service respondsToSelector:executeSelector]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(nil, lara_error(13, @"App Store purchase history service is unavailable."));
@@ -542,6 +673,8 @@ static void lara_query_purchased_entry(long long adamID, NSString *bundleID, voi
     };
     void (^processResults)(id, id) = ^(id results, id errorObject) {
         NSArray *rows = lara_history_rows(results);
+        NSError *error = [errorObject isKindOfClass:[NSError class]] ? (NSError *)errorObject : nil;
+        lara_log(@"purchase history results rows=%lu error=%@", (unsigned long)rows.count, error.localizedDescription ?: @"none");
         NSDictionary *best = nil;
         for (id row in rows) {
             NSDictionary *entry = lara_entry_from_history_row(row, adamID, bundleID);
@@ -552,10 +685,11 @@ static void lara_query_purchased_entry(long long adamID, NSString *bundleID, voi
             if (best[@"redownloadParameters"]) break;
         }
         if (best) {
+            NSDictionary *params = best[@"redownloadParameters"];
+            lara_log(@"purchase history matched entry params=%@ owner=%@", params ? [[params allKeys] componentsJoinedByString:@","] : @"none", best[@"ownerAccountDSID"] ?: @0);
             finish(best, nil);
             return;
         }
-        NSError *error = [errorObject isKindOfClass:[NSError class]] ? (NSError *)errorObject : nil;
         finish(nil, error ?: lara_error(14, @"This app is not in the active App Store account's purchase history."));
     };
     void (^startQuery)(void) = ^{
@@ -572,11 +706,12 @@ static void lara_query_purchased_entry(long long adamID, NSString *bundleID, voi
             finish(nil, lara_error(15, exception.reason ?: @"Purchase history query failed."));
         }
     };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    int64_t historyTimeout = dsid ? 30 : 10;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, historyTimeout * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         finish(nil, lara_error(16, @"Timed out reading App Store purchase history."));
     });
     SEL updateSelector = NSSelectorFromString(@"updateForAccountID:withCompletionHandler:");
-    if ([service respondsToSelector:updateSelector]) {
+    if (dsid && [service respondsToSelector:updateSelector]) {
         void (^updateHandler)(id) = ^(id errorObject) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 startQuery();
@@ -636,7 +771,8 @@ static BOOL lara_try_storekit_ui(long long adamID, long long externalVersionID, 
             lara_log(@"StoreKitUI created no purchases");
             return NO;
         }
-        id accountIdentifier = lara_first_value(activeAccount, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]);
+        id accountIdentifier = lara_dsid_from_account(activeAccount);
+        if (!accountIdentifier) accountIdentifier = lara_first_value(activeAccount, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]);
         NSNumber *ownerDSID = entry[@"ownerAccountDSID"];
         NSArray *capabilities = entry[@"requiredCapabilities"];
         BOOL usesLocalRedownload = [entry[@"redownloadParameters"] isKindOfClass:[NSDictionary class]] && [(NSDictionary *)entry[@"redownloadParameters"] count] > 0;
@@ -729,7 +865,8 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
         if ([capabilities isKindOfClass:[NSArray class]]) lara_set_object(purchase, @"setRequiredCapabilities:", capabilities);
         if ([ownerDSID longLongValue] > 0) lara_set_object(purchase, @"setOwnerAccountDSID:", ownerDSID);
         lara_set_bool(purchase, @"setUsesLocalRedownloadParametersIfPossible:", usesLocalRedownload);
-        id accountIdentifier = lara_first_value(activeAccount, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]);
+        id accountIdentifier = lara_dsid_from_account(activeAccount);
+        if (!accountIdentifier) accountIdentifier = lara_first_value(activeAccount, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]);
         if (accountIdentifier) lara_set_object(purchase, @"setAccountIdentifier:", accountIdentifier);
         id request = lara_msg1((id)[requestClass alloc], @"initWithPurchases:", @[purchase]);
         if (!request) return NO;
@@ -1020,8 +1157,7 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
         lara_load_store();
         id activeAccount = lara_active_store_account();
         if (!activeAccount) {
-            completion(lara_error(51, @"No active App Store account. Sign in to the App Store in Settings."));
-            return;
+            lara_log(@"continuing without resolved store account");
         }
         id proxy = lara_application_proxy(bundleID);
         BOOL installed = proxy ? lara_bool(lara_value(proxy, @"isInstalled")) : NO;
@@ -1037,7 +1173,11 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
         if (storeKitStarted) return;
         BOOL storeServicesStarted = lara_try_store_services(adamID, externalVersionID, bundleID, buyParameters, entry ?: @{}, activeAccount, installed, completion);
         if (storeServicesStarted) return;
-        completion(lara_error(52, @"The App Store installation APIs are unavailable on this iOS version."));
+        if (!activeAccount) {
+            completion(lara_error(51, @"No active App Store account was found and the App Store installation APIs failed. Make sure Settings > Media & Purchases is signed in."));
+        } else {
+            completion(lara_error(52, @"The App Store installation APIs are unavailable on this iOS version."));
+        }
     });
 }
 
