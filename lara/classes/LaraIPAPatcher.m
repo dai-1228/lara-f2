@@ -1,6 +1,7 @@
 #import "LaraStoreCore.h"
 #import <zlib.h>
 #import <unistd.h>
+#import <sys/sysctl.h>
 
 static uint16_t LaraZipRd16(const uint8_t *p)
 {
@@ -236,6 +237,25 @@ static BOOL LaraZipWriteStoredEntry(NSFileHandle *outFH, uint64_t *outOffset, NS
     return YES;
 }
 
+static uint64_t LaraZipDataDescriptorLength(NSFileHandle *src, uint64_t dataEnd, uint64_t fileSize, LaraZipEntry *entry)
+{
+    if (!(entry.flags & 0x0008) || dataEnd >= fileSize) return 0;
+    uint64_t available = MIN((uint64_t)24, fileSize - dataEnd);
+    NSData *head = LaraZipReadAt(src, dataEnd, (NSUInteger)available, NULL);
+    if (!head || head.length < 12) return 0;
+    const uint8_t *p = head.bytes;
+    NSUInteger offset = 0;
+    if (head.length >= 4 && LaraZipRd32(p) == 0x08074b50) offset = 4;
+    BOOL zip64 = entry.usize >= 0xffffffffULL || entry.csize >= 0xffffffffULL || entry.versionNeeded >= 45;
+    NSUInteger need = offset + 4 + (zip64 ? 16 : 8);
+    if (head.length < need) return 0;
+    uint32_t crc = LaraZipRd32(p + offset);
+    uint64_t csize = zip64 ? LaraZipRd64(p + offset + 4) : LaraZipRd32(p + offset + 4);
+    uint64_t usize = zip64 ? LaraZipRd64(p + offset + 12) : LaraZipRd32(p + offset + 8);
+    if (crc == entry.crc && csize == entry.csize && usize == entry.usize) return need;
+    return 0;
+}
+
 static BOOL LaraZipCopyRange(NSFileHandle *src, NSFileHandle *outFH, uint64_t offset, uint64_t length, uint64_t *outOffset)
 {
     uint64_t remaining = length;
@@ -434,6 +454,19 @@ BOOL LaraPatchIPA(NSString *ipaPath, NSData *metadata, NSArray<NSData *> *sinfs,
     NSString *appName = LaraPlistString(info[@"CFBundleDisplayName"]) ?: LaraPlistString(info[@"CFBundleName"]) ?: bundleID;
     NSString *version = LaraPlistString(info[@"CFBundleShortVersionString"]) ?: @"";
     NSString *executable = LaraPlistString(info[@"CFBundleExecutable"]) ?: @"";
+    NSString *buildVersion = LaraPlistString(info[@"CFBundleVersion"]) ?: @"";
+    NSString *minimumOS = LaraPlistString(info[@"MinimumOSVersion"]) ?: @"";
+    NSArray *deviceFamilies = [info[@"UIDeviceFamily"] isKindOfClass:[NSArray class]] ? info[@"UIDeviceFamily"] : nil;
+    NSArray *supportedDevices = [info[@"UISupportedDevices"] isKindOfClass:[NSArray class]] ? info[@"UISupportedDevices"] : nil;
+    char machine[128] = {0};
+    size_t machineLen = sizeof(machine);
+    if (sysctlbyname("hw.machine", machine, &machineLen, NULL, 0) != 0) machine[0] = '\0';
+    NSString *device = [NSString stringWithUTF8String:machine] ?: @"?";
+    BOOL deviceSupported = !supportedDevices.count || [supportedDevices containsObject:device];
+    LaraCoreLog(@"package info bundle=%@ version=%@ build=%@ minOS=%@ families=%@ supportedDevices=%lu device=%@ deviceSupported=%d",
+                bundleID ?: @"?", version ?: @"?", buildVersion ?: @"?", minimumOS ?: @"?",
+                [deviceFamilies componentsJoinedByString:@","] ?: @"?", (unsigned long)supportedDevices.count,
+                device, deviceSupported ? 1 : 0);
     NSMutableDictionary<NSString *, NSData *> *replacements = [NSMutableDictionary dictionary];
     replacements[@"iTunesMetadata.plist"] = metadata;
 
@@ -504,6 +537,7 @@ BOOL LaraPatchIPA(NSString *ipaPath, NSData *metadata, NSArray<NSData *> *sinfs,
         }
     }
 
+    LaraCoreLog(@"package license manifest=%d sinfs=%lu targets=%lu", manifestEntry ? 1 : 0, (unsigned long)sinfs.count, (unsigned long)replacements.count);
     NSString *outPath = [ipaPath stringByAppendingString:@".patched"];
     [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
     if (![[NSFileManager defaultManager] createFileAtPath:outPath contents:nil attributes:nil]) {
@@ -542,6 +576,7 @@ BOOL LaraPatchIPA(NSString *ipaPath, NSData *metadata, NSArray<NSData *> *sinfs,
             uint16_t lfhNameLen = LaraZipRd16(lp + 26);
             uint16_t lfhExtraLen = LaraZipRd16(lp + 28);
             uint64_t total = 30 + (uint64_t)lfhNameLen + (uint64_t)lfhExtraLen + entry.csize;
+            total += LaraZipDataDescriptorLength(src, entry.localOffset + total, fileSize, entry);
             if (entry.localOffset + total > fileSize) {
                 if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"The downloaded package is damaged.");
                 ok = NO;

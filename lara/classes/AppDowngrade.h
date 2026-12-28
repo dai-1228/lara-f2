@@ -28,6 +28,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *storeFront;
 @end
 
+@interface LaraPreparedDowngrade : NSObject
+@property (nonatomic, copy) NSString *ipaPath;
+@property (nonatomic, copy) NSString *appName;
+@property (nonatomic, copy) NSString *bundleID;
+@property (nonatomic, copy) NSString *version;
+@end
+
 @interface LaraAppDowngrade : NSObject
 + (void)setLogHandler:(void (^ _Nullable)(NSString *message))handler;
 + (void)loadInstalledAppsWithCompletion:(void (^)(NSArray<LaraDowngradeApp *> *apps))completion;
@@ -42,6 +49,15 @@ NS_ASSUME_NONNULL_BEGIN
                  progress:(void (^ _Nullable)(NSString *message))progress
                completion:(void (^)(LaraStoreAccount * _Nullable account, NSError * _Nullable error))completion;
 + (void)signOut;
++ (void)installStateForBundleID:(NSString *)bundleID completion:(void (^)(BOOL installed, BOOL placeholder))completion;
++ (void)prepareDowngradeForAdamID:(long long)adamID
+                         versionID:(long long)versionID
+                          bundleID:(NSString *)bundleID
+                          progress:(void (^ _Nullable)(NSString *message))progress
+                        completion:(void (^)(LaraPreparedDowngrade * _Nullable prepared, NSError * _Nullable error))completion;
++ (void)installPreparedDowngrade:(LaraPreparedDowngrade *)prepared
+                        progress:(void (^ _Nullable)(NSString *message))progress
+                      completion:(void (^)(NSError * _Nullable error))completion;
 + (void)downgradeAppWithAdamID:(long long)adamID
              externalVersionID:(long long)externalVersionID
                      bundleID:(NSString *)bundleID

@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "AppDowngrade.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -30,6 +31,13 @@ NS_ASSUME_NONNULL_BEGIN
                                              code:(NSString *)code
                                          progress:(nullable void (^)(NSString *message))progress
                                             error:(NSError * _Nullable * _Nullable)error;
+- (nullable LaraPreparedDowngrade *)prepareDowngradeAdamID:(long long)adamID
+                                        externalVersionID:(long long)externalVersionID
+                                                bundleID:(NSString *)bundleID
+                                                progress:(nullable void (^)(NSString *message))progress
+                                                   error:(NSError * _Nullable * _Nullable)error;
+- (nullable NSError *)installPreparedDowngrade:(LaraPreparedDowngrade *)prepared
+                                      progress:(nullable void (^)(NSString *message))progress;
 - (nullable NSError *)downgradeAppAdamID:(long long)adamID
                        externalVersionID:(long long)externalVersionID
                                bundleID:(NSString *)bundleID

@@ -16,6 +16,9 @@
 @implementation LaraStoreAccount
 @end
 
+@implementation LaraPreparedDowngrade
+@end
+
 static void (^lara_log_handler)(NSString *message) = nil;
 static NSMutableArray *lara_retained = nil;
 
@@ -526,6 +529,23 @@ static LaraStoreAccount *lara_account_from_session(LaraStoreSession *session)
     });
 }
 
++ (void)installStateForBundleID:(NSString *)bundleID completion:(void (^)(BOOL, BOOL))completion
+{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        id proxy = bundleID.length ? lara_application_proxy(bundleID) : nil;
+        BOOL installed = lara_proxy_installed(proxy);
+        BOOL placeholder = NO;
+        if (proxy) {
+            if (lara_bool(lara_value(proxy, @"isPlaceholder"))) placeholder = YES;
+            if (lara_bool(lara_value(proxy, @"isDemotedApp"))) placeholder = YES;
+            if (!installed) placeholder = YES;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(installed, placeholder);
+        });
+    });
+}
+
 + (void)currentAccountWithCompletion:(void (^)(LaraStoreAccount *))completion
 {
     dispatch_async(lara_store_queue(), ^{
@@ -558,6 +578,52 @@ static LaraStoreAccount *lara_account_from_session(LaraStoreSession *session)
 {
     dispatch_async(lara_store_queue(), ^{
         [[LaraAppleStore shared] signOut];
+    });
+}
+
++ (void)prepareDowngradeForAdamID:(long long)adamID versionID:(long long)externalVersionID bundleID:(NSString *)bundleID progress:(void (^)(NSString *))progress completion:(void (^)(LaraPreparedDowngrade *, NSError *))completion
+{
+    if (adamID <= 0 || externalVersionID <= 0 || !bundleID.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, LaraStoreError(LaraStoreErrorGeneric, @"Missing App Store or app identifiers."));
+        });
+        return;
+    }
+    dispatch_async(lara_store_queue(), ^{
+        lara_log(@"preparing downgrade adamID=%lld externalID=%lld bundle=%@", adamID, externalVersionID, bundleID);
+        NSError *error = nil;
+        LaraPreparedDowngrade *prepared = [[LaraAppleStore shared] prepareDowngradeAdamID:adamID externalVersionID:externalVersionID bundleID:bundleID progress:^(NSString *message) {
+            if (progress) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    progress(message);
+                });
+            }
+        } error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(prepared, error);
+        });
+    });
+}
+
++ (void)installPreparedDowngrade:(LaraPreparedDowngrade *)prepared progress:(void (^)(NSString *))progress completion:(void (^)(NSError *))completion
+{
+    if (!prepared) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(LaraStoreError(LaraStoreErrorInstall, @"The prepared package is missing."));
+        });
+        return;
+    }
+    dispatch_async(lara_store_queue(), ^{
+        NSError *error = [[LaraAppleStore shared] installPreparedDowngrade:prepared progress:^(NSString *message) {
+            if (progress) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    progress(message);
+                });
+            }
+        }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(error);
+        });
     });
 }
 

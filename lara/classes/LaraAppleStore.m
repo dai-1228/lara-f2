@@ -1247,20 +1247,25 @@ static BOOL LaraStoreRequestAuthenticate(LaraStoreSession *session, NSString *ap
     return session.hasValidSession ? session : nil;
 }
 
-- (NSError *)downgradeAppAdamID:(long long)adamID externalVersionID:(long long)externalVersionID bundleID:(NSString *)bundleID progress:(void (^)(NSString *))progress
+- (LaraPreparedDowngrade *)prepareDowngradeAdamID:(long long)adamID externalVersionID:(long long)externalVersionID bundleID:(NSString *)bundleID progress:(void (^)(NSString *))progress error:(NSError **)error
 {
     if (adamID <= 0 || externalVersionID <= 0 || !bundleID.length) {
-        return LaraStoreError(LaraStoreErrorGeneric, @"Missing App Store or app identifiers.");
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Missing App Store or app identifiers.");
+        return nil;
     }
     LaraStoreSession *session = [LaraStoreSession loadSession];
     if (!session.hasValidSession) {
-        return LaraStoreError(LaraStoreErrorReauthRequired, @"Sign in to your Apple ID in App Downgrade first.");
+        if (error) *error = LaraStoreError(LaraStoreErrorReauthRequired, @"Sign in to your Apple ID in App Downgrade first.");
+        return nil;
     }
     [LaraInstaller cleanupTemporaryPackages];
     if (progress) progress(@"Preparing App Store download...");
     NSError *ticketError = nil;
     NSDictionary *ticket = LaraTicketForVersion(session, adamID, externalVersionID, bundleID, progress, &ticketError);
-    if (!ticket) return ticketError ?: LaraStoreError(LaraStoreErrorGeneric, @"Could not get the App Store download.");
+    if (!ticket) {
+        if (error) *error = ticketError ?: LaraStoreError(LaraStoreErrorGeneric, @"Could not get the App Store download.");
+        return nil;
+    }
     NSURL *downloadURL = ticket[@"url"];
     NSData *metadataData = ticket[@"metadataData"];
     NSArray<NSData *> *sinfs = ticket[@"sinfs"];
@@ -1283,7 +1288,8 @@ static BOOL LaraStoreRequestAuthenticate(LaraStoreSession *session, NSString *ap
     } error:&downloadError];
     if (!downloaded) {
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-        return downloadError ?: LaraStoreError(LaraStoreErrorNetwork, @"Download failed.");
+        if (error) *error = downloadError ?: LaraStoreError(LaraStoreErrorNetwork, @"Download failed.");
+        return nil;
     }
     unsigned long long downloadedSize = [[[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileSize] unsignedLongLongValue];
     LaraCoreLog(@"package downloaded bytes=%llu", downloadedSize);
@@ -1292,19 +1298,38 @@ static BOOL LaraStoreRequestAuthenticate(LaraStoreSession *session, NSString *ap
     NSError *patchError = nil;
     if (!LaraPatchIPA(path, metadataData, sinfs, bundleID, &info, &patchError)) {
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-        return patchError ?: LaraStoreError(LaraStoreErrorGeneric, @"Could not prepare the installation package.");
+        if (error) *error = patchError ?: LaraStoreError(LaraStoreErrorGeneric, @"Could not prepare the installation package.");
+        return nil;
     }
-    NSString *appName = info[@"name"];
-    NSString *version = info[@"version"];
-    NSString *patchedBundleID = info[@"bundleID"];
-    if (!appName.length) appName = displayName;
-    if (!version.length) version = [NSString stringWithFormat:@"%lld", externalVersionID];
-    if (!patchedBundleID.length) patchedBundleID = bundleID;
+    LaraPreparedDowngrade *prepared = [[LaraPreparedDowngrade alloc] init];
+    prepared.ipaPath = path;
+    prepared.appName = info[@"name"];
+    prepared.version = info[@"version"];
+    prepared.bundleID = info[@"bundleID"];
+    if (!prepared.appName.length) prepared.appName = displayName;
+    if (!prepared.version.length) prepared.version = [NSString stringWithFormat:@"%lld", externalVersionID];
+    if (!prepared.bundleID.length) prepared.bundleID = bundleID;
+    return prepared;
+}
+
+- (NSError *)installPreparedDowngrade:(LaraPreparedDowngrade *)prepared progress:(void (^)(NSString *))progress
+{
+    if (!prepared.ipaPath.length || !prepared.bundleID.length) {
+        return LaraStoreError(LaraStoreErrorInstall, @"The prepared package is incomplete.");
+    }
     NSError *installError = nil;
-    if (![LaraInstaller installIPAAtURL:[NSURL fileURLWithPath:path] appName:appName bundleID:patchedBundleID version:version progress:progress error:&installError]) {
+    if (![LaraInstaller installIPAAtURL:[NSURL fileURLWithPath:prepared.ipaPath] appName:prepared.appName ?: prepared.bundleID bundleID:prepared.bundleID version:prepared.version ?: @"" progress:progress error:&installError]) {
         return installError ?: LaraStoreError(LaraStoreErrorInstall, @"Could not open the installer.");
     }
     return nil;
+}
+
+- (NSError *)downgradeAppAdamID:(long long)adamID externalVersionID:(long long)externalVersionID bundleID:(NSString *)bundleID progress:(void (^)(NSString *))progress
+{
+    NSError *error = nil;
+    LaraPreparedDowngrade *prepared = [self prepareDowngradeAdamID:adamID externalVersionID:externalVersionID bundleID:bundleID progress:progress error:&error];
+    if (!prepared) return error ?: LaraStoreError(LaraStoreErrorGeneric, @"Could not prepare the downgrade.");
+    return [self installPreparedDowngrade:prepared progress:progress];
 }
 
 @end
