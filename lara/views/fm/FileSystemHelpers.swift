@@ -334,6 +334,17 @@ enum santanderfs {
         let size = vfs_filesize(item.path)
         guard size > 0, size <= maxbytes else { return nil }
 
+        let tmpdir = URL(fileURLWithPath: NSTemporaryDirectory())
+        if let existing = try? FileManager.default.contentsOfDirectory(at: tmpdir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            let cutoff = Date().addingTimeInterval(-3600)
+            for file in existing where file.lastPathComponent.hasPrefix("santander_") {
+                let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                if let date, date < cutoff {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+        }
+
         let ext = (item.path as NSString).pathExtension
         let name = "santander_" + UUID().uuidString + (ext.isEmpty ? "" : ".\(ext)")
         let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(name)

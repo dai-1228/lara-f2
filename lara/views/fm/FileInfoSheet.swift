@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Combine
 import UniformTypeIdentifiers
 
 struct FileInfoProperties {
@@ -25,25 +26,44 @@ struct FileInfoProperties {
     var executable: Bool
 }
 
+final class santanderinfomodel: ObservableObject {
+    @Published var info: FileInfoProperties?
+    private var token = UUID()
+
+    func load(path: String) {
+        let token = UUID()
+        self.token = token
+        DispatchQueue.global(qos: .userInitiated).async {
+            let info = santanderfs.fileDetails(path: path)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.token == token else { return }
+                self.info = info
+            }
+        }
+    }
+
+    func cancel() {
+        token = UUID()
+    }
+}
+
 struct infosheetcontent: View {
     let entry: santanderitem
-    @State private var fileInfo: FileInfoProperties?
-    
+    @StateObject private var model = santanderinfomodel()
+
     var body: some View {
         Group {
-            if let info = fileInfo {
+            if let info = model.info {
                 santanderinfosheet(name: entry.name, file: info)
             } else {
                 ProgressView()
                     .onAppear {
-                        DispatchQueue.global(qos: .userInitiated).async {
-                            let info = santanderfs.fileDetails(path: entry.path)
-                            DispatchQueue.main.async {
-                                fileInfo = info
-                            }
-                        }
+                        model.load(path: entry.path)
                     }
             }
+        }
+        .onDisappear {
+            model.cancel()
         }
     }
 }

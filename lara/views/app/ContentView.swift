@@ -10,7 +10,6 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var mgr: laramgr
-    @ObservedObject private var logger = globallogger
     @AppStorage("selectedMethod") private var selectedmethod: method = .hybrid
     @AppStorage("logsdisplaymode") private var selectedlogsdisplaymode: logsdisplaymode = .toolbar
     @AppStorage("loggerNoBS") private var loggernobs: Bool = true
@@ -360,45 +359,54 @@ struct ContentView: View {
     @ViewBuilder
     private var InlineLogsSection: some View {
         if selectedlogsdisplaymode == .content {
-            Section {
-                ScrollView {
-                    if loggernobs {
-                        let combined = logger.logs.joined(separator: "\n")
-                        Text(combined)
+            InlineLogsSectionView()
+        }
+    }
+}
+
+private struct InlineLogsSectionView: View {
+    @ObservedObject private var logger = globallogger
+    @AppStorage("loggerNoBS") private var loggernobs: Bool = true
+
+    var body: some View {
+        Section {
+            ScrollView {
+                if loggernobs {
+                    let combined = String(logger.logs.suffix(4000).joined(separator: "\n").suffix(300_000))
+                    Text(combined)
+                        .font(.system(size: 13, design: .monospaced))
+                        .lineSpacing(1)
+                        .textSelection(.enabled)
+                        .onTapGesture {
+                            UIPasteboard.general.string = combined
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                } else {
+                    ForEach(Array(logger.logs.suffix(4000).enumerated()), id: \.offset) { _, log in
+                        Text(log)
                             .font(.system(size: 13, design: .monospaced))
                             .lineSpacing(1)
                             .textSelection(.enabled)
                             .onTapGesture {
-                                UIPasteboard.general.string = combined
+                                UIPasteboard.general.string = log
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             }
-                    } else {
-                        ForEach(Array(logger.logs.enumerated()), id: \.offset) { _, log in
-                            Text(log)
-                                .font(.system(size: 13, design: .monospaced))
-                                .lineSpacing(1)
-                                .textSelection(.enabled)
-                                .onTapGesture {
-                                    UIPasteboard.general.string = log
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                }
-                        }
                     }
                 }
-                .frame(height: 250)
-                
-                Button("Copy All") {
-                    UIPasteboard.general.string = logger.logs.joined(separator: "\n\n")
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                }
-                
-                Button("Clear") {
-                    logger.clear()
-                }
-                .foregroundColor(.red)
-            } header: {
-                HeaderLabel(text: "Logs", icon: "terminal")
             }
+            .frame(height: 250)
+
+            Button("Copy All") {
+                UIPasteboard.general.string = logger.logs.suffix(4000).joined(separator: "\n\n")
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            }
+
+            Button("Clear") {
+                logger.clear()
+            }
+            .foregroundColor(.red)
+        } header: {
+            HeaderLabel(text: "Logs", icon: "terminal")
         }
     }
 }

@@ -607,8 +607,12 @@ struct RemoteView: View {
     private func stopfreakydog(_ proc: RemoteCall) {
         freakyrunning = false
         freakyseq += 1
-        let result = disable_freaky_dog_overlay(proc)
-        mgr.logmsg("(rc) disable_freaky_dog_overlay() -> \(result)")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = disable_freaky_dog_overlay(proc)
+            DispatchQueue.main.async {
+                self.mgr.logmsg("(rc) disable_freaky_dog_overlay() -> \(result)")
+            }
+        }
     }
 
     private func parseRemoteCallArgs(_ text: String) -> (args: [UInt64], error: String?) {

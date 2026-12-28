@@ -50,7 +50,11 @@ struct GravityLiteView: View {
         .navigationTitle("Gravity Lite")
         .onAppear { CyanideHomeRuntime.bootstrap() }
         .onDisappear {
-            if active { stop() }
+            if active {
+                CyanideHomeRuntime.runSpringBoardSilent(mgr) {
+                    ch_gravity_stop()
+                }
+            }
         }
     }
 

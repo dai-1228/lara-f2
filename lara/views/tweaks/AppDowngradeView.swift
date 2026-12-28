@@ -610,7 +610,6 @@ final class AppDowngradeDetailModel: ObservableObject {
     }
 
     func stopPolling() {
-        waiting = false
         pollToken = UUID()
     }
 

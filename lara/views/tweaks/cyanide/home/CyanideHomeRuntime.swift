@@ -57,6 +57,15 @@ enum CyanideHomeRuntime {
         }
     }
 
+    static func runSpringBoardSilent(_ mgr: laramgr, work: @escaping () -> Bool) {
+        bootstrap()
+        guard mgr.rcready, let proc = mgr.sbProc else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            ch_remote_set_session(proc)
+            _ = work()
+        }
+    }
+
     static func runIntSpringBoard(_ mgr: laramgr, name: String,
                                   work: @escaping () -> Int,
                                   completion: @escaping (Int) -> Void) {

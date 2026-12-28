@@ -52,7 +52,6 @@ struct DynamicStageLiteView: View {
             cySyncVarRW(mgr)
             running = cy_stagestrip_running()
         }
-        .onDisappear { running = cy_stagestrip_running() }
     }
 
     private func apply() {

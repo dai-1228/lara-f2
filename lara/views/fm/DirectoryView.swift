@@ -56,6 +56,7 @@ final class santanderdirmodel: ObservableObject {
     var sort: santandersort = .az
     var showhidden = true
     var recsearch = false
+    private var token = UUID()
 
     init(item: santanderitem, readsbx: Bool, writevfs: Bool) {
         self.item = item
@@ -64,6 +65,8 @@ final class santanderdirmodel: ObservableObject {
     }
 
     func load(query: String = "") {
+        let token = UUID()
+        self.token = token
         loading = true
         let item = item
         let readsbx = readsbx
@@ -90,13 +93,18 @@ final class santanderdirmodel: ObservableObject {
                 fallback: listing.empty
             )
 
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.token == token else { return }
                 self.allitems = listing.items
                 self.shownitems = shown
                 self.emptymsg = empty
                 self.loading = false
             }
         }
+    }
+
+    func cancel() {
+        token = UUID()
     }
 }
 
@@ -131,6 +139,25 @@ struct santanderdirview: View {
 
     var body: some View {
         List {
+            Section {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                    TextField("Search", text: $query)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
             if model.loading && model.shownitems.isEmpty {
                 Section {
                     HStack {
@@ -148,7 +175,7 @@ struct santanderdirview: View {
                 Section {
                     ForEach(model.shownitems) { entry in
                         Button {
-                            nav.stack.append(entry)
+                            nav.push(entry)
                         } label: {
                             row(entry: entry)
                         }
@@ -213,10 +240,12 @@ struct santanderdirview: View {
             }
         }
         .navigationTitle(item.path == "/" ? "/" : item.name)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always))
         .onAppear {
             syncsettings()
             model.load()
+        }
+        .onDisappear {
+            model.cancel()
         }
         .onChange(of: query) { newvalue in
             syncsettings()

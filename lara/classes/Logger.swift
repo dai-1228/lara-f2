@@ -131,6 +131,9 @@ class Logger: ObservableObject {
             }
 
             self.lastwasdivider = false
+            if self.logs.count > 12000 {
+                self.logs.removeFirst(self.logs.count - 6000)
+            }
         }
 
         appendtofile([message])
@@ -250,6 +253,9 @@ class Logger: ObservableObject {
             let filtered = lines.filter { !shouldignore($0) }
             DispatchQueue.main.async {
                 self.logs.append(contentsOf: filtered)
+                if self.logs.count > 12000 {
+                    self.logs.removeFirst(self.logs.count - 6000)
+                }
             }
             appendtofile(filtered)
             for line in filtered {

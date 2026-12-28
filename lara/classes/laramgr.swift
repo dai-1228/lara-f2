@@ -51,7 +51,7 @@ private func clearImmutableForOverwriteIfNeeded(path: String) -> String? {
 }
 
 final class laramgr: ObservableObject {
-    @Published var log: String = ""
+    var log: String = ""
     @Published var hasOffsets: Bool = false
     @Published var dsrunning: Bool = false
     @Published var dsready: Bool = false
@@ -243,6 +243,9 @@ final class laramgr: ObservableObject {
 
     func logmsg(_ message: String) {
         DispatchQueue.main.async {
+            if self.log.count > 200000 {
+                self.log = String(self.log.suffix(100000))
+            }
             self.log += message + "\n"
             globallogger.log(message)
         }
