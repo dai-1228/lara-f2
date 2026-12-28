@@ -66,6 +66,8 @@ static UIWindow *LaraSAPWindow(void)
 - (NSString *)proxyURLString
 {
     LaraLoopbackServer *server = LaraSharedLoopbackServer();
+    [server startWithError:nil];
+    if (!server.baseURLString.length) return @"";
     return [server.baseURLString stringByAppendingString:@"proxy"];
 }
 
