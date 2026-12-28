@@ -50,6 +50,7 @@ NS_ASSUME_NONNULL_BEGIN
                completion:(void (^)(LaraStoreAccount * _Nullable account, NSError * _Nullable error))completion;
 + (void)signOut;
 + (void)installStateForBundleID:(NSString *)bundleID completion:(void (^)(BOOL installed, BOOL placeholder))completion;
++ (void)uninstallAppForBundleID:(NSString *)bundleID completion:(void (^)(BOOL success))completion;
 + (void)prepareDowngradeForAdamID:(long long)adamID
                          versionID:(long long)versionID
                           bundleID:(NSString *)bundleID

@@ -536,57 +536,66 @@ final class AppDowngradeDetailModel: ObservableObject {
     func startDowngrade(_ version: DowngradeVersionItem) {
         guard !busy, !waiting else { return }
         installError = nil
-        status = L("Starting...")
+        status = L("Checking installed app...")
         busy = true
         targetVersion = version
         let aid = adamID
         let eid = version.externalVersionID
         let bid = bundleID
-        LaraAppDowngrade.prepare(forAdamID: aid, versionID: eid, bundleID: bid, progress: { [weak self] message in
-            DispatchQueue.main.async {
-                self?.status = message
+        let name = self.name
+        Task { @MainActor in
+            let check = await LaraDowngradeOffload.prepareForInstall(bundleID: bid, appName: name)
+            if case .failure(let offloadError) = check {
+                self.finishFailure(offloadError.localizedDescription)
+                return
             }
-        }, completion: { [weak self] prepared, error in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if let error {
-                    self.finishFailure(error.localizedDescription)
-                    return
+            self.status = L("Starting...")
+            LaraAppDowngrade.prepare(forAdamID: aid, versionID: eid, bundleID: bid, progress: { [weak self] message in
+                DispatchQueue.main.async {
+                    self?.status = message
                 }
-                guard let prepared else {
-                    self.finishFailure(L("Could not prepare the downgrade."))
-                    return
-                }
-                self.status = LF("Preparing %@ for installation...", prepared.appName)
-                Task { @MainActor in
-                    let result = await LaraDowngradeOffload.prepareForInstall(bundleID: prepared.bundleID, appName: prepared.appName)
-                    if case .failure(let offloadError) = result {
-                        self.finishFailure(offloadError.localizedDescription)
+            }, completion: { [weak self] prepared, error in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if let error {
+                        self.finishFailure(error.localizedDescription)
                         return
                     }
-                    self.status = L("Opening installer...")
-                    LaraAppDowngrade.installPreparedDowngrade(prepared, progress: { [weak self] message in
-                        DispatchQueue.main.async {
-                            self?.status = message
+                    guard let prepared else {
+                        self.finishFailure(L("Could not prepare the downgrade."))
+                        return
+                    }
+                    self.status = LF("Preparing %@ for installation...", prepared.appName)
+                    Task { @MainActor in
+                        let result = await LaraDowngradeOffload.prepareForInstall(bundleID: prepared.bundleID, appName: prepared.appName)
+                        if case .failure(let offloadError) = result {
+                            self.finishFailure(offloadError.localizedDescription)
+                            return
                         }
-                    }, completion: { [weak self] error in
-                        DispatchQueue.main.async {
-                            guard let self else { return }
-                            self.busy = false
-                            if let error {
-                                self.installError = error.localizedDescription
-                                self.status = nil
-                            } else {
-                                self.waiting = true
-                                self.waitStart = Date()
-                                self.status = LF("Install prompted for version %@. Confirm the system prompt and keep lara open.", version.displayVersion)
-                                self.beginPolling()
+                        self.status = L("Opening installer...")
+                        LaraAppDowngrade.installPreparedDowngrade(prepared, progress: { [weak self] message in
+                            DispatchQueue.main.async {
+                                self?.status = message
                             }
-                        }
-                    })
+                        }, completion: { [weak self] error in
+                            DispatchQueue.main.async {
+                                guard let self else { return }
+                                self.busy = false
+                                if let error {
+                                    self.installError = error.localizedDescription
+                                    self.status = nil
+                                } else {
+                                    self.waiting = true
+                                    self.waitStart = Date()
+                                    self.status = LF("Install prompted for version %@. Confirm the system prompt and keep lara open.", version.displayVersion)
+                                    self.beginPolling()
+                                }
+                            }
+                        })
+                    }
                 }
-            }
-        })
+            })
+        }
     }
 
     private func finishFailure(_ message: String) {
@@ -767,7 +776,7 @@ struct AppDowngradeDetailView: View {
             } header: {
                 HeaderLabel(text: "Versions", icon: "clock.arrow.circlepath")
             } footer: {
-                Text("Choose a version to download it from Apple and install it. The installed app is removed automatically first, so its app data will be deleted. Keep lara open during the download and installation.")
+                Text("Delete the installed app first (including any offloaded copy); OTA installation cannot overwrite an installed app. Then choose a version to download and install. Keep lara open during the download and installation.")
             }
         }
         .navigationTitle("Downgrade")

@@ -546,6 +546,76 @@ static LaraStoreAccount *lara_account_from_session(LaraStoreSession *session)
     });
 }
 
++ (void)uninstallAppForBundleID:(NSString *)bundleID completion:(void (^)(BOOL))completion
+{
+    if (!bundleID.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(NO);
+        });
+        return;
+    }
+    NSLock *lock = [[NSLock alloc] init];
+    __block BOOL finished = NO;
+    void (^finish)(BOOL) = ^(BOOL success) {
+        [lock lock];
+        if (finished) {
+            [lock unlock];
+            return;
+        }
+        finished = YES;
+        [lock unlock];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(success);
+        });
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        finish(NO);
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = NO;
+        lara_load_ls();
+        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+        id workspace = lara_msg0((id)workspaceClass, @"defaultWorkspace");
+        if (workspace) {
+            SEL selector = NSSelectorFromString(@"uninstallApplication:withOptions:error:");
+            if ([workspace respondsToSelector:selector]) {
+                NSError *error = nil;
+                @try {
+                    ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(workspace, selector, bundleID, nil, &error);
+                } @catch (__unused NSException *exception) {
+                    ok = NO;
+                }
+                lara_log(@"direct uninstall workspace error=%@", error ? error.localizedDescription : @"none");
+            }
+            if (!ok) {
+                SEL selector2 = NSSelectorFromString(@"uninstallApplication:withOptions:");
+                if ([workspace respondsToSelector:selector2]) {
+                    @try {
+                        ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(workspace, selector2, bundleID, nil);
+                    } @catch (__unused NSException *exception) {
+                        ok = NO;
+                    }
+                }
+            }
+        }
+        if (!ok) {
+            lara_load_framework(@"/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination");
+            Class coordinatorClass = NSClassFromString(@"IXAppInstallCoordinator");
+            SEL selector = NSSelectorFromString(@"uninstallAppWithBundleID:error:");
+            if (coordinatorClass && [coordinatorClass respondsToSelector:selector]) {
+                NSError *error = nil;
+                @try {
+                    ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(coordinatorClass, selector, bundleID, &error);
+                } @catch (__unused NSException *exception) {
+                    ok = NO;
+                }
+                lara_log(@"direct uninstall coordinator error=%@", error ? error.localizedDescription : @"none");
+            }
+        }
+        finish(ok);
+    });
+}
+
 + (void)currentAccountWithCompletion:(void (^)(LaraStoreAccount *))completion
 {
     dispatch_async(lara_store_queue(), ^{
