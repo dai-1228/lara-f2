@@ -278,6 +278,275 @@ static BOOL LaraZipCopyRange(NSFileHandle *src, NSFileHandle *outFH, uint64_t of
     return YES;
 }
 
+static BOOL LaraZipCopyStoredOriginal(LaraZipEntry *entry, NSFileHandle *src, NSFileHandle *outFH, uint64_t fileSize, uint64_t *outOffset, LaraZipEntry **outEntry, NSError **error)
+{
+    if (entry.csize >= 0xffffffffULL || entry.usize >= 0xffffffffULL || entry.nameData.length > 65535) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"The package contains an oversized stored entry.");
+        return NO;
+    }
+    NSData *localHeader = LaraZipReadAt(src, entry.localOffset, 30, error);
+    if (!localHeader) return NO;
+    const uint8_t *lp = localHeader.bytes;
+    if (LaraZipRd32(lp) != 0x04034b50) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"The downloaded package is damaged.");
+        return NO;
+    }
+    uint16_t lfhNameLen = LaraZipRd16(lp + 26);
+    uint16_t lfhExtraLen = LaraZipRd16(lp + 28);
+    uint64_t dataOffset = entry.localOffset + 30 + lfhNameLen + lfhExtraLen;
+    if (dataOffset + entry.csize > fileSize) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"The downloaded package is damaged.");
+        return NO;
+    }
+    uint16_t flags = entry.flags & ~0x0049U;
+    NSMutableData *header = [NSMutableData data];
+    LaraZipWr32(header, 0x04034b50);
+    LaraZipWr16(header, 20);
+    LaraZipWr16(header, flags);
+    LaraZipWr16(header, 0);
+    LaraZipWr16(header, entry.modTime);
+    LaraZipWr16(header, entry.modDate);
+    LaraZipWr32(header, entry.crc);
+    LaraZipWr32(header, (uint32_t)entry.csize);
+    LaraZipWr32(header, (uint32_t)entry.usize);
+    LaraZipWr16(header, (uint16_t)entry.nameData.length);
+    LaraZipWr16(header, 0);
+    uint64_t localOffset = *outOffset;
+    if (!LaraZipWriteData(outFH, header) || !LaraZipWriteData(outFH, entry.nameData)) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not write the patched package.");
+        return NO;
+    }
+    uint64_t cursor = localOffset + header.length + entry.nameData.length;
+    if (!LaraZipCopyRange(src, outFH, dataOffset, entry.csize, &cursor)) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not copy a package entry.");
+        return NO;
+    }
+    *outOffset = cursor;
+    if (outEntry) {
+        LaraZipEntry *copy = [[LaraZipEntry alloc] init];
+        copy.path = entry.path;
+        copy.nameData = entry.nameData;
+        copy.extraData = entry.extraData;
+        copy.commentData = entry.commentData;
+        copy.versionMade = entry.versionMade;
+        copy.versionNeeded = 20;
+        copy.flags = flags;
+        copy.method = 0;
+        copy.modTime = entry.modTime;
+        copy.modDate = entry.modDate;
+        copy.crc = entry.crc;
+        copy.csize = entry.csize;
+        copy.usize = entry.usize;
+        copy.localOffset = localOffset;
+        copy.externalAttr = entry.externalAttr;
+        *outEntry = copy;
+    }
+    return YES;
+}
+
+static BOOL LaraZipStreamDeflateOriginal(LaraZipEntry *entry, NSFileHandle *src, NSFileHandle *outFH, uint64_t fileSize, uint64_t *outOffset, LaraZipEntry **outEntry, NSError **error)
+{
+    if (entry.csize >= 0xffffffffULL || entry.usize >= 0xffffffffULL || entry.nameData.length > 65535) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"The package contains an oversized compressed entry.");
+        return NO;
+    }
+    NSData *localHeader = LaraZipReadAt(src, entry.localOffset, 30, error);
+    if (!localHeader) return NO;
+    const uint8_t *lp = localHeader.bytes;
+    if (LaraZipRd32(lp) != 0x04034b50) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"The downloaded package is damaged.");
+        return NO;
+    }
+    uint16_t lfhNameLen = LaraZipRd16(lp + 26);
+    uint16_t lfhExtraLen = LaraZipRd16(lp + 28);
+    uint64_t dataOffset = entry.localOffset + 30 + lfhNameLen + lfhExtraLen;
+    if (dataOffset + entry.csize > fileSize) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"The downloaded package is damaged.");
+        return NO;
+    }
+    uint16_t flags = (entry.flags & ~0x0041U) | 0x0008U;
+    uint64_t localOffset = *outOffset;
+    NSMutableData *header = [NSMutableData data];
+    LaraZipWr32(header, 0x04034b50);
+    LaraZipWr16(header, 20);
+    LaraZipWr16(header, flags);
+    LaraZipWr16(header, 8);
+    LaraZipWr16(header, entry.modTime);
+    LaraZipWr16(header, entry.modDate);
+    LaraZipWr32(header, 0);
+    LaraZipWr32(header, 0);
+    LaraZipWr32(header, 0);
+    LaraZipWr16(header, (uint16_t)entry.nameData.length);
+    LaraZipWr16(header, 0);
+    if (!LaraZipWriteData(outFH, header) || !LaraZipWriteData(outFH, entry.nameData)) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not write the patched package.");
+        return NO;
+    }
+    uint64_t cursor = localOffset + header.length + entry.nameData.length;
+    z_stream inflateStream;
+    z_stream deflateStream;
+    memset(&inflateStream, 0, sizeof(inflateStream));
+    memset(&deflateStream, 0, sizeof(deflateStream));
+    if (inflateInit2(&inflateStream, -15) != Z_OK) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not initialize package decompression.");
+        return NO;
+    }
+    if (deflateInit2(&deflateStream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        inflateEnd(&inflateStream);
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not initialize package compression.");
+        return NO;
+    }
+    uint8_t *inputBuffer = malloc(256 * 1024);
+    uint8_t *middleBuffer = malloc(256 * 1024);
+    uint8_t *outputBuffer = malloc(256 * 1024);
+    if (!inputBuffer || !middleBuffer || !outputBuffer) {
+        free(inputBuffer);
+        free(middleBuffer);
+        free(outputBuffer);
+        inflateEnd(&inflateStream);
+        deflateEnd(&deflateStream);
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not allocate package buffers.");
+        return NO;
+    }
+    uint64_t remainingInput = entry.csize;
+    uint64_t inputOffset = dataOffset;
+    uint32_t crc = (uint32_t)crc32(0L, Z_NULL, 0);
+    uint64_t totalUncompressed = 0;
+    uint64_t totalCompressed = 0;
+    BOOL ok = YES;
+    while (ok) {
+        if (inflateStream.avail_in == 0 && remainingInput > 0) {
+            NSUInteger want = (NSUInteger)MIN(remainingInput, (uint64_t)(256 * 1024));
+            NSData *chunk = LaraZipReadAt(src, inputOffset, want, error);
+            if (!chunk) {
+                ok = NO;
+                break;
+            }
+            memcpy(inputBuffer, chunk.bytes, chunk.length);
+            inflateStream.next_in = inputBuffer;
+            inflateStream.avail_in = (uInt)chunk.length;
+            inputOffset += chunk.length;
+            remainingInput -= chunk.length;
+        }
+        inflateStream.next_out = middleBuffer;
+        inflateStream.avail_out = 256 * 1024;
+        int inflateStatus = inflate(&inflateStream, Z_NO_FLUSH);
+        if (inflateStatus != Z_OK && inflateStatus != Z_STREAM_END && inflateStatus != Z_BUF_ERROR) {
+            if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not decompress a package entry.");
+            ok = NO;
+            break;
+        }
+        NSUInteger produced = 256 * 1024 - inflateStream.avail_out;
+        if (produced > 0) {
+            crc = (uint32_t)crc32(crc, middleBuffer, (uInt)produced);
+            totalUncompressed += produced;
+            deflateStream.next_in = middleBuffer;
+            deflateStream.avail_in = (uInt)produced;
+            while (deflateStream.avail_in > 0) {
+                deflateStream.next_out = outputBuffer;
+                deflateStream.avail_out = 256 * 1024;
+                int deflateStatus = deflate(&deflateStream, Z_NO_FLUSH);
+                if (deflateStatus != Z_OK) {
+                    if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not compress a package entry.");
+                    ok = NO;
+                    break;
+                }
+                NSUInteger compressed = 256 * 1024 - deflateStream.avail_out;
+                if (compressed > 0) {
+                    NSData *outputChunk = [NSData dataWithBytes:outputBuffer length:compressed];
+                    if (!LaraZipWriteData(outFH, outputChunk)) {
+                        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not write the patched package.");
+                        ok = NO;
+                        break;
+                    }
+                    totalCompressed += compressed;
+                }
+            }
+            if (!ok) break;
+        }
+        if (inflateStatus == Z_STREAM_END) break;
+        if (inflateStatus == Z_BUF_ERROR && inflateStream.avail_in == 0 && remainingInput == 0 && produced == 0) {
+            if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"The compressed package entry is incomplete.");
+            ok = NO;
+            break;
+        }
+    }
+    if (ok) {
+        deflateStream.next_in = NULL;
+        deflateStream.avail_in = 0;
+        while (ok) {
+            deflateStream.next_out = outputBuffer;
+            deflateStream.avail_out = 256 * 1024;
+            int deflateStatus = deflate(&deflateStream, Z_FINISH);
+            if (deflateStatus != Z_OK && deflateStatus != Z_STREAM_END && deflateStatus != Z_BUF_ERROR) {
+                if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not finish compressing a package entry.");
+                ok = NO;
+                break;
+            }
+            NSUInteger compressed = 256 * 1024 - deflateStream.avail_out;
+            if (compressed > 0) {
+                NSData *outputChunk = [NSData dataWithBytes:outputBuffer length:compressed];
+                if (!LaraZipWriteData(outFH, outputChunk)) {
+                    if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not write the patched package.");
+                    ok = NO;
+                    break;
+                }
+                totalCompressed += compressed;
+            }
+            if (deflateStatus == Z_STREAM_END) break;
+            if (deflateStatus == Z_BUF_ERROR && compressed == 0) {
+                if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not finish compressing a package entry.");
+                ok = NO;
+                break;
+            }
+        }
+    }
+    free(inputBuffer);
+    free(middleBuffer);
+    free(outputBuffer);
+    inflateEnd(&inflateStream);
+    deflateEnd(&deflateStream);
+    if (!ok) return NO;
+    if (totalUncompressed != entry.usize || crc != entry.crc) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"A package entry failed verification while repacking.");
+        return NO;
+    }
+    if (totalCompressed >= 0xffffffffULL) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"The repacked package is too large.");
+        return NO;
+    }
+    NSMutableData *descriptor = [NSMutableData data];
+    LaraZipWr32(descriptor, 0x08074b50);
+    LaraZipWr32(descriptor, crc);
+    LaraZipWr32(descriptor, (uint32_t)totalCompressed);
+    LaraZipWr32(descriptor, (uint32_t)totalUncompressed);
+    if (!LaraZipWriteData(outFH, descriptor)) {
+        if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Could not write the patched package.");
+        return NO;
+    }
+    *outOffset = cursor + totalCompressed + descriptor.length;
+    if (outEntry) {
+        LaraZipEntry *copy = [[LaraZipEntry alloc] init];
+        copy.path = entry.path;
+        copy.nameData = entry.nameData;
+        copy.extraData = entry.extraData;
+        copy.commentData = entry.commentData;
+        copy.versionMade = entry.versionMade;
+        copy.versionNeeded = 20;
+        copy.flags = flags;
+        copy.method = 8;
+        copy.modTime = entry.modTime;
+        copy.modDate = entry.modDate;
+        copy.crc = crc;
+        copy.csize = totalCompressed;
+        copy.usize = totalUncompressed;
+        copy.localOffset = localOffset;
+        copy.externalAttr = entry.externalAttr;
+        *outEntry = copy;
+    }
+    return YES;
+}
+
 BOOL LaraPatchIPA(NSString *ipaPath, NSData *metadata, NSArray<NSData *> *sinfs, NSString *expectedBundleID, NSDictionary<NSString *, id> * _Nullable * _Nullable outInfo, NSError **error)
 {
     if (!ipaPath.length || !metadata.length || !sinfs.count) {
@@ -561,6 +830,14 @@ BOOL LaraPatchIPA(NSString *ipaPath, NSData *metadata, NSArray<NSData *> *sinfs,
             ok = LaraZipWriteStoredEntry(outFH, &outOffset, entry.path, replacement, &newEntry);
             if (ok && newEntry) [outputEntries addObject:newEntry];
             [handled addObject:entry.path];
+        } else if (entry.method == 8) {
+            LaraZipEntry *newEntry = nil;
+            ok = LaraZipStreamDeflateOriginal(entry, src, outFH, fileSize, &outOffset, &newEntry, error);
+            if (ok && newEntry) [outputEntries addObject:newEntry];
+        } else if (entry.method == 0) {
+            LaraZipEntry *newEntry = nil;
+            ok = LaraZipCopyStoredOriginal(entry, src, outFH, fileSize, &outOffset, &newEntry, error);
+            if (ok && newEntry) [outputEntries addObject:newEntry];
         } else {
             NSData *localHeader = LaraZipReadAt(src, entry.localOffset, 30, error);
             if (!localHeader) {

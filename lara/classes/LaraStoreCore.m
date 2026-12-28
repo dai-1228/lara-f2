@@ -874,6 +874,7 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
         [self.stateLock lock];
         self.packageRequests += 1;
         [self.stateLock unlock];
+        LaraCoreLog(@"package request partial=%d start=%llu length=%llu", partial ? 1 : 0, (unsigned long long)start, (unsigned long long)length);
     }
     uint64_t remaining = length;
     uint8_t *buf = malloc(256 * 1024);
@@ -892,6 +893,9 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
         } else {
             break;
         }
+    }
+    if (isPackage) {
+        LaraCoreLog(@"package response done sent=%llu total=%llu", (unsigned long long)(length - remaining), (unsigned long long)length);
     }
     free(buf);
     close(fileFD);
