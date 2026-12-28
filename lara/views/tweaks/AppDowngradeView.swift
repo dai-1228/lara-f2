@@ -600,6 +600,11 @@ final class AppDowngradeDetailModel: ObservableObject {
         poll()
     }
 
+    func stopPolling() {
+        waiting = false
+        pollToken = UUID()
+    }
+
     private func poll() {
         guard waiting else { return }
         let token = pollToken
@@ -762,7 +767,7 @@ struct AppDowngradeDetailView: View {
             } header: {
                 HeaderLabel(text: "Versions", icon: "clock.arrow.circlepath")
             } footer: {
-                Text("Choose a version to download it from Apple and install it over the current app. The app is offloaded automatically first; your data stays on the device. Keep lara open during the download and installation.")
+                Text("Choose a version to download it from Apple and install it. The installed app is removed automatically first, so its app data will be deleted. Keep lara open during the download and installation.")
             }
         }
         .navigationTitle("Downgrade")
@@ -770,6 +775,9 @@ struct AppDowngradeDetailView: View {
             if mgr.sbxready {
                 model.startIfNeeded()
             }
+        }
+        .onDisappear {
+            model.stopPolling()
         }
         .alert(item: $selectedVersion) { version in
             Alert(

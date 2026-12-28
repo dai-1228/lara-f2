@@ -31,6 +31,7 @@ class Logger: ObservableObject {
     private var ogstderr: Int32 = -1
     private var logfileurl: URL?
     private var logfilehandle: FileHandle?
+    private let filelock = NSLock()
     private let nobullshitkey = "loggernobullshit"
     private let ignoredlogsubstrings = [
         "Faulty glyph",
@@ -184,11 +185,13 @@ class Logger: ObservableObject {
             self.lastmessage = nil
             self.repeatCount = 0
         }
+        filelock.lock()
         if let url = logfileurl {
             try? logfilehandle?.close()
             try? "".write(to: url, atomically: true, encoding: .utf8)
             logfilehandle = try? FileHandle(forWritingTo: url)
         }
+        filelock.unlock()
     }
 
     func capture() {
@@ -234,11 +237,9 @@ class Logger: ObservableObject {
         try? pipe.fileHandleForReading.close()
         stdoutpipe = nil
 
-        if let handle = logfilehandle {
-            try? handle.synchronize()
-            try? handle.close()
-            logfilehandle = nil
-        }
+        filelock.lock()
+        try? logfilehandle?.synchronize()
+        filelock.unlock()
     }
 
     private func appendraw(_ chunk: String) {
@@ -296,6 +297,7 @@ class Logger: ObservableObject {
     private func setuplogfile() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let url = docs.appendingPathComponent("lara.log")
+        filelock.lock()
         logfileurl = url
         
         if FileManager.default.fileExists(atPath: url.path) {
@@ -319,9 +321,12 @@ class Logger: ObservableObject {
             try? logfilehandle?.write(contentsOf: data)
             try? logfilehandle?.synchronize()
         }
+        filelock.unlock()
     }
 
     private func reopenlogfileondemand() {
+        filelock.lock()
+        defer { filelock.unlock() }
         if logfilehandle != nil { return }
         guard let url = logfileurl else { return }
         if !FileManager.default.fileExists(atPath: url.path) {
@@ -334,13 +339,15 @@ class Logger: ObservableObject {
     }
 
     private func appendtofile(_ lines: [String]) {
-        guard let handle = logfilehandle else { return }
         let filtered = lines.filter { !shouldignore($0) }
         guard !filtered.isEmpty else { return }
         let text = filtered.joined(separator: "\n") + "\n"
-        if let data = text.data(using: .utf8) {
+        guard let data = text.data(using: .utf8) else { return }
+        filelock.lock()
+        if let handle = logfilehandle {
             try? handle.write(contentsOf: data)
             try? handle.synchronize()
         }
+        filelock.unlock()
     }
 }

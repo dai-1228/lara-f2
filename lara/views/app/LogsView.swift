@@ -16,11 +16,17 @@ struct LogsView: View {
         return docs.appendingPathComponent("lara.log")
     }()
 
+    private var shownLogs: [String] {
+        logger.logs.suffix(4000).map { line in
+            line.count > 4000 ? String(line.prefix(4000)) + "…" : line
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 if UserDefaults.standard.bool(forKey: nobullshitkey) {
-                    let combined = logger.logs.joined(separator: "\n")
+                    let combined = String(shownLogs.joined(separator: "\n").suffix(300_000))
                     Text(combined)
                         .font(.system(size: 13, design: .monospaced))
                         .lineSpacing(1)
@@ -29,7 +35,7 @@ struct LogsView: View {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         }
                 } else {
-                    ForEach(Array(logger.logs.enumerated()), id: \.offset) { _, log in
+                    ForEach(Array(shownLogs.enumerated()), id: \.offset) { _, log in
                         Text(log)
                             .font(.system(size: 13, design: .monospaced))
                             .lineSpacing(1)

@@ -496,60 +496,8 @@ static NSURL *LaraAuthenticateEndpoint(LaraStoreSession *session, NSError **erro
 static NSDictionary<NSString *, id> *LaraPurchaseMetadata(NSDictionary<NSString *, id> *source, LaraStoreSession *session, NSString *appID, id purchaseDate)
 {
     NSMutableDictionary<NSString *, id> *metadata = [NSMutableDictionary dictionaryWithDictionary:source ?: @{}];
-    NSArray<NSString *> *parts = session.displayName.length && ![session.displayName isEqualToString:session.appleID]
-        ? [session.displayName componentsSeparatedByString:@" "] : @[];
-    unsigned long long dsidValue = strtoull(session.dsid.UTF8String ?: "", NULL, 10);
-    NSNumber *dsidNumber = [NSNumber numberWithUnsignedLongLong:dsidValue];
-    NSMutableDictionary<NSString *, id> *info = [NSMutableDictionary dictionary];
-    info[@"AppleID"] = session.appleID ?: @"";
-    info[@"UserName"] = session.appleID ?: @"";
-    info[@"DSPersonID"] = dsidNumber;
-    info[@"DownloaderID"] = dsidNumber;
-    info[@"PurchaserID"] = dsidNumber;
-    info[@"FamilyID"] = @0;
-    if (parts.count) {
-        info[@"FirstName"] = parts.firstObject;
-        if (parts.count > 1) info[@"LastName"] = [parts[1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    }
-    NSString *storeFront = session.fullStoreFront.length ? session.fullStoreFront : session.storeFront;
-    if (storeFront.length) info[@"AccountStoreFront"] = storeFront;
-    NSString *dateString = nil;
-    if ([purchaseDate isKindOfClass:[NSDate class]]) {
-        static NSISO8601DateFormatter *formatter = nil;
-        static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{
-            formatter = [[NSISO8601DateFormatter alloc] init];
-        });
-        dateString = [formatter stringFromDate:(NSDate *)purchaseDate];
-    } else if ([purchaseDate isKindOfClass:[NSString class]]) {
-        dateString = (NSString *)purchaseDate;
-    }
-    if (!dateString.length) {
-        static NSISO8601DateFormatter *formatter = nil;
-        static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{
-            formatter = [[NSISO8601DateFormatter alloc] init];
-        });
-        dateString = [formatter stringFromDate:[NSDate date]];
-    }
-    metadata[@"com.apple.iTunesStore.downloadInfo"] = @{@"accountInfo": info, @"purchaseDate": dateString};
-    metadata[@"appleId"] = session.appleID ?: @"";
     metadata[@"apple-id"] = session.appleID ?: @"";
     metadata[@"userName"] = session.appleID ?: @"";
-    if (dsidValue > 0) {
-        metadata[@"DSPersonID"] = dsidNumber;
-        metadata[@"downloader-id"] = dsidNumber;
-        metadata[@"purchaser-id"] = dsidNumber;
-    }
-    id currentItem = metadata[@"itemId"];
-    if ([currentItem isKindOfClass:[NSString class]] && [(NSString *)currentItem length]) {
-        unsigned long long itemValue = strtoull(((NSString *)currentItem).UTF8String, NULL, 10);
-        if (itemValue > 0) metadata[@"itemId"] = [NSNumber numberWithUnsignedLongLong:itemValue];
-    } else if (!currentItem && appID.length) {
-        unsigned long long itemValue = strtoull(appID.UTF8String, NULL, 10);
-        if (itemValue > 0) metadata[@"itemId"] = [NSNumber numberWithUnsignedLongLong:itemValue];
-    }
-    if (!metadata[@"purchaseDate"]) metadata[@"purchaseDate"] = [NSDate date];
     return metadata;
 }
 
@@ -720,16 +668,39 @@ static BOOL LaraAcquireFreeLicense(LaraStoreSession *session, long long adamID, 
     return NO;
 }
 
-static NSDictionary *LaraFetchSongRaw(LaraStoreSession *session, long long adamID, long long externalVersionID, BOOL fallback, NSString **outFailure, NSError **error)
+static BOOL LaraStoreRequestAuthenticate(LaraStoreSession *session, NSString *appleID, NSString *password, NSString *code, void (^progress)(NSString *message), NSError **error);
+
+static NSData *LaraGuidBytes(NSString *guid)
+{
+    if (guid.length != 12) return nil;
+    NSMutableData *data = [NSMutableData dataWithLength:6];
+    uint8_t *bytes = data.mutableBytes;
+    for (NSUInteger i = 0; i < 6; i++) {
+        unsigned int value = 0;
+        NSScanner *scanner = [NSScanner scannerWithString:[guid substringWithRange:NSMakeRange(i * 2, 2)]];
+        if (![scanner scanHexInt:&value]) return nil;
+        bytes[i] = (uint8_t)value;
+    }
+    return data;
+}
+
+static NSString *LaraSerialNumber(NSString *guid)
+{
+    NSData *bytes = LaraGuidBytes(guid);
+    if (bytes.length != 6) return @"0";
+    uint8_t serial[9] = {0x54, 0xc8, 0xb0, 0xa9, 0x88, 0, 0, 0, 0};
+    memcpy(serial + 5, (const uint8_t *)bytes.bytes + 2, 4);
+    return [[NSData dataWithBytes:serial length:sizeof(serial)] base64EncodedStringWithOptions:0];
+}
+
+static NSDictionary *LaraFetchSongRaw(LaraStoreSession *session, long long adamID, long long externalVersionID, NSInteger mode, NSString **outFailure, NSError **error)
 {
     NSMutableDictionary<NSString *, id> *payload = [NSMutableDictionary dictionary];
+    payload[@"creditDisplay"] = @"";
     payload[@"guid"] = session.guid ?: @"";
-    payload[@"salableAdamId"] = @(adamID);
-    payload[@"serialNumber"] = @"0";
-    if (fallback) {
-        payload[@"appExtVrsId"] = [NSString stringWithFormat:@"%lld", externalVersionID];
-    } else {
-        payload[@"externalVersionId"] = [NSString stringWithFormat:@"%lld", externalVersionID];
+    payload[@"salableAdamId"] = mode == 0 ? [NSString stringWithFormat:@"%lld", adamID] : @(adamID);
+    payload[@"serialNumber"] = mode == 0 ? LaraSerialNumber(session.guid) : @"0";
+    if (mode == 0) {
         NSError *kbsyncError = nil;
         NSString *kbsync = [[LaraSAPRuntime shared] kbsyncForGUID:session.guid dsid:session.dsid error:&kbsyncError];
         if (!kbsync.length) {
@@ -737,17 +708,21 @@ static NSDictionary *LaraFetchSongRaw(LaraStoreSession *session, long long adamI
             return nil;
         }
         payload[@"kbsync"] = kbsync;
+        payload[@"externalVersionId"] = [NSString stringWithFormat:@"%lld", externalVersionID];
+    } else {
+        payload[@"appExtVrsId"] = [NSString stringWithFormat:@"%lld", externalVersionID];
     }
     NSData *body = LaraEncodePlist(payload);
     if (!body.length) {
         if (error) *error = LaraStoreError(LaraStoreErrorPlist, @"Could not build the download request.");
         return nil;
     }
-    NSString *base = fallback
-        ? @"https://downloaddispatch.itunes.apple.com/up/backgroundUpdateProduct"
-        : @"https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download";
+    NSString *base = mode == 0
+        ? @"https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download"
+        : (mode == 1 ? @"https://downloaddispatch.itunes.apple.com/r/redownload" : @"https://downloaddispatch.itunes.apple.com/up/updateProduct");
     NSURL *endpoint = [NSURL URLWithString:[NSString stringWithFormat:@"%@?guid=%@", base, session.guid ?: @""]];
-    NSDictionary<NSString *, NSString *> *headers = LaraAuthHeaders(session);
+    NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary dictionaryWithDictionary:LaraAuthHeaders(session)];
+    headers[@"Content-Type"] = mode == 0 ? @"application/x-www-form-urlencoded; charset=utf-8" : @"application/x-apple-plist";
     NSString *cookie = nil;
     NSError *requestError = nil;
     LaraHTTPResponse *response = LaraStoreRequest(session, endpoint, @"POST", headers, body, NO, YES, &cookie, &requestError);
@@ -772,20 +747,23 @@ static NSDictionary *LaraFetchSongRaw(LaraStoreSession *session, long long adamI
     return dict;
 }
 
-static BOOL LaraStoreRequestAuthenticate(LaraStoreSession *session, NSString *appleID, NSString *password, NSString *code, void (^progress)(NSString *message), NSError **error);
-
 static NSDictionary *LaraTicketForVersion(LaraStoreSession *session, long long adamID, long long externalVersionID, NSString *bundleID, void (^progress)(NSString *message), NSError **error)
 {
     NSDictionary *song = nil;
     BOOL purchased = NO;
     BOOL refreshed = NO;
-    BOOL triedFallback = NO;
+    NSInteger mode = 0;
     NSInteger postRetries = 3;
-    for (int attempt = 0; attempt < 14 && !song; attempt++) {
+    for (int attempt = 0; attempt < 18 && !song; attempt++) {
         NSString *failure = @"";
         NSError *requestError = nil;
-        NSDictionary *dict = LaraFetchSongRaw(session, adamID, externalVersionID, triedFallback, &failure, &requestError);
+        LaraCoreLog(@"download request mode=%ld", (long)mode);
+        NSDictionary *dict = LaraFetchSongRaw(session, adamID, externalVersionID, mode, &failure, &requestError);
         if (!dict) {
+            if (mode < 2) {
+                mode += 1;
+                continue;
+            }
             if (error) *error = requestError;
             return nil;
         }
@@ -841,8 +819,8 @@ static NSDictionary *LaraTicketForVersion(LaraStoreSession *session, long long a
             if (error) *error = failureError ?: LaraStoreError(LaraStoreErrorGeneric, @"Apple could not complete the download request.");
             return nil;
         }
-        if (!triedFallback) {
-            triedFallback = YES;
+        if (mode < 2) {
+            mode += 1;
             continue;
         }
         if (error) *error = LaraStoreError(LaraStoreErrorGeneric, @"Apple did not return a download for this version.");
@@ -889,14 +867,15 @@ static NSDictionary *LaraTicketForVersion(LaraStoreSession *session, long long a
         return nil;
     }
     NSDictionary *finalMetadata = LaraPurchaseMetadata(metadata, session, [NSString stringWithFormat:@"%lld", adamID], song[@"purchaseDate"]);
-    NSData *metadataData = LaraEncodePlist(finalMetadata);
+    NSData *metadataData = LaraEncodeBinaryPlist(finalMetadata);
     if (!metadataData.length) {
         if (error) *error = LaraStoreError(LaraStoreErrorPlist, @"Could not encode package metadata.");
         return nil;
     }
     NSString *itemName = LaraPlistString(finalMetadata[@"itemName"]) ?: LaraPlistString(metadata[@"bundleDisplayName"]) ?: bundleID;
-    LaraCoreLog(@"download ticket ready version=%@", metadataVersion.length ? metadataVersion : @"unknown");
-    return @{@"url": url, @"metadataData": metadataData, @"metadata": finalMetadata, @"sinfs": sinfs, @"name": itemName ?: bundleID};
+    NSString *artworkURL = LaraPlistString(song[@"artworkURL"]) ?: @"";
+    LaraCoreLog(@"download ticket ready version=%@ artwork=%d", metadataVersion.length ? metadataVersion : @"unknown", artworkURL.length ? 1 : 0);
+    return @{@"url": url, @"metadataData": metadataData, @"metadata": finalMetadata, @"sinfs": sinfs, @"name": itemName ?: bundleID, @"artworkURL": artworkURL};
 }
 
 static BOOL LaraStoreRequestAuthenticate(LaraStoreSession *session, NSString *appleID, NSString *password, NSString *code, void (^progress)(NSString *message), NSError **error)
@@ -1294,9 +1273,23 @@ static BOOL LaraStoreRequestAuthenticate(LaraStoreSession *session, NSString *ap
     unsigned long long downloadedSize = [[[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileSize] unsignedLongLongValue];
     LaraCoreLog(@"package downloaded bytes=%llu", downloadedSize);
     if (progress) progress(@"Preparing installation package...");
+    NSData *artworkData = nil;
+    NSString *artworkURLString = ticket[@"artworkURL"];
+    if (artworkURLString.length) {
+        NSURL *artworkURL = [NSURL URLWithString:artworkURLString];
+        if (artworkURL && [[artworkURL.scheme lowercaseString] isEqualToString:@"https"]) {
+            NSError *artworkError = nil;
+            LaraHTTPResponse *artworkResponse = [[LaraHTTPClient shared] requestURL:artworkURL method:@"GET" headers:nil body:nil allowRedirects:YES timeout:60.0 error:&artworkError];
+            if (artworkResponse.response.statusCode == 200 && artworkResponse.data.length) {
+                artworkData = artworkResponse.data;
+            } else {
+                LaraCoreLog(@"package artwork fetch failed status=%ld", (long)(artworkResponse ? artworkResponse.response.statusCode : 0));
+            }
+        }
+    }
     NSDictionary *info = nil;
     NSError *patchError = nil;
-    if (!LaraPatchIPA(path, metadataData, sinfs, bundleID, &info, &patchError)) {
+    if (!LaraPatchIPA(path, metadataData, sinfs, artworkData, bundleID, &info, &patchError)) {
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
         if (error) *error = patchError ?: LaraStoreError(LaraStoreErrorGeneric, @"Could not prepare the installation package.");
         return nil;

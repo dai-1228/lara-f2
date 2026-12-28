@@ -206,6 +206,14 @@ NSData *LaraEncodePlist(NSDictionary<NSString *, id> *dict)
     return data;
 }
 
+NSData *LaraEncodeBinaryPlist(NSDictionary<NSString *, id> *dict)
+{
+    if (!dict) return nil;
+    NSError *error = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:dict format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+    return data;
+}
+
 NSString *LaraPlistString(id value)
 {
     if ([value isKindOfClass:[NSString class]]) return value;
@@ -630,6 +638,8 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
 @property (nonatomic, assign) NSInteger packageRequests;
 @property (nonatomic, strong) NSURL *runtimeRoot;
 @property (nonatomic, assign) BOOL started;
+@property (nonatomic, strong) NSURL *latestPackageURL;
+@property (nonatomic, strong) NSData *latestInstallPage;
 @end
 
 @implementation LaraLoopbackServer
@@ -744,6 +754,24 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
     return [self.baseURLString stringByAppendingFormat:@"data/%@", key];
 }
 
+- (NSString *)servePackageAtURL:(NSURL *)fileURL
+{
+    if (![self startWithError:nil] || !fileURL.isFileURL || !self.port) return nil;
+    [self.stateLock lock];
+    self.latestPackageURL = fileURL;
+    [self.stateLock unlock];
+    return [NSString stringWithFormat:@"http://127.0.0.1:%u/signed.ipa", (unsigned)self.port];
+}
+
+- (NSString *)serveInstallPage:(NSString *)html
+{
+    if (![self startWithError:nil] || !html.length || !self.port) return nil;
+    [self.stateLock lock];
+    self.latestInstallPage = [html dataUsingEncoding:NSUTF8StringEncoding];
+    [self.stateLock unlock];
+    return [NSString stringWithFormat:@"http://127.0.0.1:%u/install", (unsigned)self.port];
+}
+
 - (void)handleConnection:(int)fd
 {
     NSMutableData *buffer = [NSMutableData data];
@@ -834,7 +862,7 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
     uint64_t start = 0;
     uint64_t end = size > 0 ? size - 1 : 0;
     BOOL partial = NO;
-    if (rangeHeader.length) {
+    if (rangeHeader.length && !isPackage) {
         if (!LaraParseRange(rangeHeader, size, &start, &end)) {
             NSString *contentRange = [NSString stringWithFormat:@"bytes */%llu", (unsigned long long)size];
             NSData *body = [@"Range Not Satisfiable" dataUsingEncoding:NSUTF8StringEncoding];
@@ -853,7 +881,7 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
     else if ([ext isEqualToString:@"plist"]) mime = @"application/xml";
     else if ([ext isEqualToString:@"png"]) mime = @"image/png";
     NSMutableDictionary<NSString *, NSString *> *extra = [NSMutableDictionary dictionary];
-    extra[@"Accept-Ranges"] = @"bytes";
+    if (!isPackage) extra[@"Accept-Ranges"] = @"bytes";
     if (partial) {
         extra[@"Content-Range"] = [NSString stringWithFormat:@"bytes %llu-%llu/%llu", (unsigned long long)start, (unsigned long long)end, (unsigned long long)size];
     }
@@ -915,6 +943,32 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
     NSURLComponents *components = [NSURLComponents componentsWithString:[base stringByAppendingString:target]];
     if (!components) {
         [self replyFD:fd status:400 body:[NSData data] contentType:@"text/plain" extra:@{}];
+        return;
+    }
+    if ([components.path isEqualToString:@"/signed.ipa"]) {
+        NSURL *fileURL = nil;
+        [self.stateLock lock];
+        fileURL = self.latestPackageURL;
+        [self.stateLock unlock];
+        if (!fileURL) {
+            [self replyFD:fd status:404 body:[NSData data] contentType:@"text/plain" extra:@{}];
+            return;
+        }
+        [self serveFileFD:fd url:fileURL range:nil head:[method isEqualToString:@"HEAD"] isPackage:YES];
+        return;
+    }
+    if ([components.path isEqualToString:@"/install"]) {
+        NSData *page = nil;
+        [self.stateLock lock];
+        page = self.latestInstallPage;
+        [self.stateLock unlock];
+        if (!page) {
+            [self replyFD:fd status:404 body:[NSData data] contentType:@"text/plain" extra:@{}];
+            return;
+        }
+        NSData *header = LaraHTTPHeaderData(200, page.length, @"text/html; charset=utf-8", @{});
+        LaraSendAll(fd, header.bytes, header.length);
+        if (![method isEqualToString:@"HEAD"]) LaraSendAll(fd, page.bytes, page.length);
         return;
     }
     NSString *prefix = [NSString stringWithFormat:@"/%@/", self.token];
@@ -1070,7 +1124,7 @@ static UIViewController *LaraTopViewController(void)
     LaraLoopbackServer *server = LaraSharedLoopbackServer();
     if (![server startWithError:error]) return NO;
     [server resetPackageRequestCount];
-    NSString *packageURL = [server registerFileAtURL:ipaURL filename:@"app.ipa"];
+    NSString *packageURL = [server servePackageAtURL:ipaURL];
     if (!packageURL.length) {
         if (error) *error = LaraStoreError(LaraStoreErrorInstall, @"Could not prepare the local package server.");
         return NO;
@@ -1084,15 +1138,15 @@ static UIViewController *LaraTopViewController(void)
     jsITMS = [jsITMS stringByReplacingOccurrencesOfString:@"</" withString:@"<\\/"];
     NSString *html = [NSString stringWithFormat:
         @"<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-         "<meta http-equiv=\"refresh\" content=\"0;url=%@\"><title>Install</title>"
+         "<title>Install</title>"
          "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,system-ui;background:#f2f2f7;color:#000}"
          "main{text-align:center;padding:24px;max-width:420px}p{color:#6e6e73;line-height:1.5}"
          "a{display:inline-block;margin-top:12px;padding:12px 40px;border-radius:999px;background:#007aff;color:#fff;font-weight:600;text-decoration:none}"
          "@media(prefers-color-scheme:dark){body{background:#000;color:#fff}p{color:#98989d}}</style></head>"
          "<body><main><h2>%@</h2><p>If no install prompt appears, tap Install.</p><a href=\"%@\">Install</a></main>"
-         "<script>window.location = \"%@\";</script></body></html>",
-        escapedITMS, LaraHTMLEscape(appName.length ? appName : bundleID), escapedITMS, jsITMS];
-    NSString *browserURLString = [server registerData:[html dataUsingEncoding:NSUTF8StringEncoding] contentType:@"text/html; charset=utf-8"];
+         "<script>window.location.href = \"%@\";</script></body></html>",
+        LaraHTMLEscape(appName.length ? appName : bundleID), escapedITMS, jsITMS];
+    NSString *browserURLString = [server serveInstallPage:html];
     NSURL *itmsURL = [NSURL URLWithString:itms];
     NSURL *browserURL = browserURLString.length ? [NSURL URLWithString:browserURLString] : nil;
     if (!itmsURL) {
@@ -1117,32 +1171,18 @@ static UIViewController *LaraTopViewController(void)
             bgTaskActive = (bgTask != UIBackgroundTaskInvalid);
         }
         UIViewController *top = LaraTopViewController();
-        if (@available(iOS 18.0, *)) {
-            if (top && browserURL) {
-                SFSafariViewController *safari = [[SFSafariViewController alloc] initWithURL:browserURL];
-                [top presentViewController:safari animated:YES completion:^{
-                    presented = YES;
-                    dispatch_semaphore_signal(sem);
-                }];
-                return;
-            }
-        }
-        [[UIApplication sharedApplication] openURL:itmsURL options:@{} completionHandler:^(BOOL success) {
-            if (success) {
+        if (top && browserURL) {
+            SFSafariViewController *safari = [[SFSafariViewController alloc] initWithURL:browserURL];
+            [top presentViewController:safari animated:YES completion:^{
                 presented = YES;
                 dispatch_semaphore_signal(sem);
-            } else if (top && browserURL) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    SFSafariViewController *safari = [[SFSafariViewController alloc] initWithURL:browserURL];
-                    [top presentViewController:safari animated:YES completion:^{
-                        presented = YES;
-                        dispatch_semaphore_signal(sem);
-                    }];
-                });
-            } else {
+            }];
+        } else {
+            [[UIApplication sharedApplication] openURL:itmsURL options:@{} completionHandler:^(BOOL success) {
+                if (success) presented = YES;
                 dispatch_semaphore_signal(sem);
-            }
-        }];
+            }];
+        }
     });
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)) != 0) {
         if (error) *error = LaraStoreError(LaraStoreErrorInstall, @"Could not open the installer.");
@@ -1153,7 +1193,7 @@ static UIViewController *LaraTopViewController(void)
         return NO;
     }
     LaraCoreLog(@"installer presented");
-    if (progress) progress(@"Confirm the install prompt in Safari, then return to lara.");
+    if (progress) progress(@"Confirm the install prompt, then return to lara.");
     return YES;
 }
 

@@ -22,16 +22,19 @@ FOUNDATION_EXPORT void LaraCoreLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 
 FOUNDATION_EXPORT NSError *LaraStoreError(NSInteger code, NSString *message);
 NSDictionary<NSString *, id> * _Nullable LaraPlistDictionary(NSData * _Nullable data);
 NSData * _Nullable LaraEncodePlist(NSDictionary<NSString *, id> *dict);
+NSData * _Nullable LaraEncodeBinaryPlist(NSDictionary<NSString *, id> *dict);
 NSString * _Nullable LaraPlistString(id _Nullable value);
 NSData * _Nullable LaraPlistData(id _Nullable value);
 NSString * _Nullable LaraJSONString(id _Nullable object);
-BOOL LaraPatchIPA(NSString *ipaPath, NSData *metadata, NSArray<NSData *> *sinfs, NSString *expectedBundleID, NSDictionary<NSString *, id> * _Nullable * _Nullable outInfo, NSError * _Nullable * _Nullable error);
+BOOL LaraPatchIPA(NSString *ipaPath, NSData *metadata, NSArray<NSData *> *sinfs, NSData * _Nullable artwork, NSString *expectedBundleID, NSDictionary<NSString *, id> * _Nullable * _Nullable outInfo, NSError * _Nullable * _Nullable error);
 
 @interface LaraLoopbackServer : NSObject
 @property (nonatomic, readonly) NSString *baseURLString;
 - (BOOL)startWithError:(NSError * _Nullable * _Nullable)error;
 - (nullable NSString *)registerFileAtURL:(NSURL *)fileURL filename:(NSString *)filename;
 - (nullable NSString *)registerData:(NSData *)data contentType:(NSString *)contentType;
+- (nullable NSString *)servePackageAtURL:(NSURL *)fileURL;
+- (nullable NSString *)serveInstallPage:(NSString *)html;
 - (NSInteger)packageRequestCount;
 - (void)resetPackageRequestCount;
 @end
