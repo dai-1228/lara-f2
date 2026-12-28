@@ -3,6 +3,11 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <stdarg.h>
+#import <unistd.h>
+
+typedef struct __SecTask *LaraSecTaskRef;
+extern LaraSecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
+extern CFTypeRef SecTaskCopyValueForEntitlement(LaraSecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
 
 @implementation LaraDowngradeApp
 @end
@@ -12,6 +17,7 @@
 
 static void (^lara_log_handler)(NSString *message) = nil;
 static NSMutableArray *lara_retained = nil;
+static NSNumber *lara_fallback_dsid = nil;
 
 static void lara_log(NSString *format, ...)
 {
@@ -31,6 +37,37 @@ static void lara_log(NSString *format, ...)
     NSLog(@"[downgrade] %@", message);
 }
 
+static void lara_log_entitlements(void)
+{
+    lara_log(@"process uid=%d euid=%d bundle=%@", getuid(), geteuid(), [NSBundle mainBundle].bundleIdentifier ?: @"?");
+    LaraSecTaskRef task = SecTaskCreateFromSelf(NULL);
+    if (!task) {
+        lara_log(@"SecTaskCreateFromSelf failed");
+        return;
+    }
+    NSArray<NSString *> *keys = @[@"platform-application",
+                                  @"application-identifier",
+                                  @"keychain-access-groups",
+                                  @"com.apple.private.accounts.allaccounts",
+                                  @"com.apple.accounts.appleaccount.fullaccess",
+                                  @"com.apple.private.appstored",
+                                  @"com.apple.appstored.private",
+                                  @"com.apple.itunesstored.private",
+                                  @"com.apple.private.security.no-sandbox",
+                                  @"com.apple.private.coreservices.canmaplsdatabase",
+                                  @"com.apple.private.mobileinstall.allowedSPI"];
+    for (NSString *key in keys) {
+        CFTypeRef value = SecTaskCopyValueForEntitlement(task, (__bridge CFStringRef)key, NULL);
+        if (value) {
+            lara_log(@"entitlement %@ = %@", key, (__bridge id)value);
+            CFRelease(value);
+        } else {
+            lara_log(@"entitlement %@ = missing", key);
+        }
+    }
+    CFRelease(task);
+}
+
 static void lara_retain_object(id object)
 {
     if (!object) return;
@@ -42,16 +79,16 @@ static void lara_retain_object(id object)
 
 static void lara_load_framework(NSString *path)
 {
-    static NSMutableSet *loaded = nil;
+    static NSMutableSet *attempted = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        loaded = [NSMutableSet set];
+        attempted = [NSMutableSet set];
     });
-    @synchronized(loaded) {
-        if ([loaded containsObject:path]) return;
+    @synchronized(attempted) {
+        if ([attempted containsObject:path]) return;
+        [attempted addObject:path];
         void *handle = dlopen(path.UTF8String, RTLD_LAZY | RTLD_GLOBAL);
         if (handle) {
-            [loaded addObject:path];
             lara_log(@"loaded framework %@", [path lastPathComponent]);
         } else {
             const char *error = dlerror();
@@ -63,7 +100,6 @@ static void lara_load_framework(NSString *path)
 static void lara_load_ls(void)
 {
     lara_load_framework(@"/System/Library/Frameworks/CoreServices.framework/CoreServices");
-    lara_load_framework(@"/System/Library/PrivateFrameworks/MobileCoreServices.framework/MobileCoreServices");
 }
 
 static void lara_load_store(void)
@@ -504,21 +540,10 @@ static id lara_select_store_account(id store)
     return nil;
 }
 
-static id lara_select_ac_account(void)
+static id lara_select_ac_account_from_store(id accountStore)
 {
-    lara_load_framework(@"/System/Library/Frameworks/Accounts.framework/Accounts");
-    Class accountStoreClass = NSClassFromString(@"ACAccountStore");
-    if (!accountStoreClass) {
-        lara_log(@"ACAccountStore class unavailable");
-        return nil;
-    }
-    id accountStore = nil;
-    @try {
-        accountStore = [[accountStoreClass alloc] init];
-    } @catch (__unused NSException *exception) {
-        accountStore = nil;
-    }
     if (!accountStore) return nil;
+    lara_log(@"ACAccountStore instance=%@ amsActive=%d amsList=%d icActive=%d", NSStringFromClass([accountStore class]), [accountStore respondsToSelector:NSSelectorFromString(@"ams_activeiTunesAccount")], [accountStore respondsToSelector:NSSelectorFromString(@"ams_iTunesAccounts")], [accountStore respondsToSelector:NSSelectorFromString(@"ic_activeStoreAccount")]);
     id account = lara_msg0(accountStore, @"ams_activeiTunesAccount");
     if (!account) account = lara_msg0(accountStore, @"ic_activeStoreAccount");
     if (!account) account = lara_msg0(accountStore, @"ams_localiTunesAccount");
@@ -530,11 +555,139 @@ static id lara_select_ac_account(void)
     }
     for (NSString *selectorName in @[@"ams_iTunesAccounts", @"ic_allStoreAccounts"]) {
         id list = lara_msg0(accountStore, selectorName);
-        if (![list isKindOfClass:[NSArray class]]) continue;
+        if (![list isKindOfClass:[NSArray class]]) {
+            lara_log(@"ACAccountStore %@ list unavailable", selectorName);
+            continue;
+        }
+        lara_log(@"ACAccountStore %@ count=%lu", selectorName, (unsigned long)[(NSArray *)list count]);
         for (id candidate in (NSArray *)list) {
             NSNumber *dsid = lara_dsid_from_account(candidate);
             lara_log(@"ACAccount candidate sel=%@ class=%@ dsid=%@", selectorName, NSStringFromClass([candidate class]), dsid ?: @0);
             if (dsid) return candidate;
+        }
+    }
+    for (NSString *typeID in @[@"com.apple.account.iTunesStore", @"com.apple.account.AppleAccount"]) {
+        id accountType = lara_msg1(accountStore, @"accountTypeWithAccountTypeIdentifier:", typeID);
+        id list = lara_msg1(accountStore, @"accountsWithAccountType:", accountType);
+        if (![list isKindOfClass:[NSArray class]]) continue;
+        lara_log(@"ACAccountStore type=%@ count=%lu", typeID, (unsigned long)[(NSArray *)list count]);
+        for (id candidate in (NSArray *)list) {
+            NSNumber *dsid = lara_dsid_from_account(candidate);
+            lara_log(@"ACAccount type candidate class=%@ dsid=%@", NSStringFromClass([candidate class]), dsid ?: @0);
+            if (dsid) return candidate;
+        }
+    }
+    return nil;
+}
+
+static id lara_select_ac_account(void)
+{
+    lara_load_framework(@"/System/Library/Frameworks/Accounts.framework/Accounts");
+    Class accountStoreClass = NSClassFromString(@"ACAccountStore");
+    lara_log(@"ACAccountStore class=%@", accountStoreClass ? @"YES" : @"NO");
+    if (!accountStoreClass) return nil;
+    id accountStore = nil;
+    @try {
+        accountStore = [[accountStoreClass alloc] init];
+    } @catch (NSException *exception) {
+        lara_log(@"ACAccountStore init exception: %@", exception.reason ?: @"unknown");
+        accountStore = nil;
+    }
+    if (!accountStore) {
+        lara_log(@"ACAccountStore init failed");
+    } else {
+        id account = lara_select_ac_account_from_store(accountStore);
+        if (account) return account;
+    }
+    Class storeClass = NSClassFromString(@"SSAccountStore");
+    id store = lara_msg0((id)storeClass, @"defaultStore");
+    id backingStore = lara_msg0(store, @"backingAccountStore");
+    if (backingStore) {
+        lara_log(@"SSAccountStore backingAccountStore=%@", NSStringFromClass([backingStore class]));
+        id account = lara_select_ac_account_from_store(backingStore);
+        if (account) return account;
+    } else {
+        lara_log(@"SSAccountStore backingAccountStore unavailable");
+    }
+    return nil;
+}
+
+static void lara_log_account_files(void)
+{
+    NSArray<NSString *> *paths = @[@"/var/mobile/Library/Preferences/com.apple.itunesstored.plist",
+                                   @"/var/mobile/Library/Preferences/com.apple.AppStore.plist",
+                                   @"/var/mobile/Library/Preferences/com.apple.appstored.plist",
+                                   @"/var/mobile/Library/Preferences/com.apple.storekitd.plist",
+                                   @"/var/mobile/Library/Accounts/Accounts3.sqlite",
+                                   @"/var/mobile/Library/Accounts/Accounts3.sqlite-wal"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in paths) {
+        BOOL isDirectory = NO;
+        if (![fm fileExistsAtPath:path isDirectory:&isDirectory]) {
+            lara_log(@"account file missing %@", path);
+            continue;
+        }
+        if (isDirectory) {
+            lara_log(@"account dir exists %@", path);
+            continue;
+        }
+        NSDictionary *attributes = [fm attributesOfItemAtPath:path error:nil];
+        lara_log(@"account file exists %@ size=%llu", path, [attributes[NSFileSize] unsignedLongLongValue]);
+        if ([path hasSuffix:@".plist"]) {
+            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+            if ([plist isKindOfClass:[NSDictionary class]]) {
+                NSMutableArray<NSString *> *keys = [NSMutableArray array];
+                for (NSString *key in plist) {
+                    NSString *lower = key.lowercaseString;
+                    if ([lower containsString:@"token"] || [lower containsString:@"password"] || [lower containsString:@"secret"]) continue;
+                    if ([lower containsString:@"dsid"] || [lower containsString:@"account"] || [lower containsString:@"active"] || [lower containsString:@"store"]) {
+                        id value = plist[key];
+                        if ([value isKindOfClass:[NSNumber class]] || [value isKindOfClass:[NSString class]]) {
+                            [keys addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
+                        } else {
+                            [keys addObject:key];
+                        }
+                    }
+                }
+                lara_log(@"account plist %@ keys=%@", path, [keys componentsJoinedByString:@", "]);
+            }
+        }
+    }
+}
+
+static id lara_select_ak_account(void)
+{
+    lara_load_framework(@"/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit");
+    Class managerClass = NSClassFromString(@"AKAccountManager");
+    lara_log(@"AKAccountManager class=%@", managerClass ? @"YES" : @"NO");
+    id manager = lara_msg0((id)managerClass, @"sharedInstance");
+    if (!manager) return nil;
+    NSMutableArray *candidates = [NSMutableArray array];
+    id preferred = lara_msg0(manager, @"preferredAccountUsingStoreService");
+    if (preferred) [candidates addObject:preferred];
+    id recent = lara_msg0(manager, @"mostRecentlyUsedAuthKitAccount");
+    if (recent && ![candidates containsObject:recent]) [candidates addObject:recent];
+    id all = lara_msg0(manager, @"allAuthKitAccounts");
+    if ([all isKindOfClass:[NSArray class]]) {
+        for (id candidate in (NSArray *)all) {
+            if (candidate && ![candidates containsObject:candidate]) [candidates addObject:candidate];
+        }
+    }
+    lara_log(@"AKAccountManager candidates=%lu", (unsigned long)candidates.count);
+    for (id candidate in candidates) {
+        id dsidValue = lara_msg1(manager, @"DSIDForAccount:", candidate);
+        NSNumber *dsid = lara_dsid_from_account(candidate);
+        if (!dsid) {
+            long long number = lara_long_long(dsidValue);
+            if (number > 0) dsid = @(number);
+        }
+        NSString *altDSID = lara_string(lara_msg1(manager, @"altDSIDForAccount:", candidate));
+        lara_log(@"AKAccount candidate class=%@ dsid=%@ altDSID=%@", NSStringFromClass([candidate class]), dsid ?: @0, altDSID ? @"YES" : @"NO");
+        if (dsid) {
+            @synchronized([LaraAppDowngrade class]) {
+                lara_fallback_dsid = dsid;
+            }
+            return candidate;
         }
     }
     return nil;
@@ -552,11 +705,19 @@ static id lara_active_store_account(void)
         account = lara_select_ac_account();
         if (account) lara_log(@"using ACAccountStore fallback account");
     }
+    if (!account) {
+        account = lara_select_ak_account();
+        if (account) lara_log(@"using AKAccountManager fallback account");
+    }
     if (account) {
         NSNumber *dsid = lara_dsid_from_account(account);
         lara_log(@"resolved store account class=%@ dsid=%@", NSStringFromClass([account class]), dsid ?: @0);
     } else {
-        lara_log(@"no store account resolved");
+        NSNumber *fallback = nil;
+        @synchronized([LaraAppDowngrade class]) {
+            fallback = lara_fallback_dsid;
+        }
+        lara_log(@"no store account resolved fallbackDSID=%@", fallback ?: @0);
     }
     return account;
 }
@@ -565,8 +726,33 @@ static NSNumber *lara_active_dsid(void)
 {
     id account = lara_active_store_account();
     NSNumber *dsid = lara_dsid_from_account(account);
-    if (dsid) return dsid;
-    return nil;
+    if (dsid) {
+        @synchronized([LaraAppDowngrade class]) {
+            lara_fallback_dsid = dsid;
+        }
+        return dsid;
+    }
+    NSNumber *fallback = nil;
+    @synchronized([LaraAppDowngrade class]) {
+        fallback = lara_fallback_dsid;
+    }
+    return fallback;
+}
+
+static NSNumber *lara_account_identifier(id activeAccount)
+{
+    NSNumber *dsid = lara_dsid_from_account(activeAccount);
+    if (!dsid) {
+        @synchronized([LaraAppDowngrade class]) {
+            dsid = lara_fallback_dsid;
+        }
+    }
+    if (!dsid) {
+        id value = lara_first_value(activeAccount, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]);
+        long long number = lara_long_long(value);
+        if (number > 0) dsid = @(number);
+    }
+    return dsid;
 }
 
 static id lara_application_proxy(NSString *bundleID)
@@ -574,7 +760,39 @@ static id lara_application_proxy(NSString *bundleID)
     if (!bundleID.length) return nil;
     lara_load_ls();
     Class proxyClass = NSClassFromString(@"LSApplicationProxy");
-    return lara_msg1((id)proxyClass, @"applicationProxyForIdentifier:", bundleID);
+    id proxy = lara_msg1((id)proxyClass, @"applicationProxyForIdentifier:", bundleID);
+    if (proxy) return proxy;
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    id workspace = lara_msg0((id)workspaceClass, @"defaultWorkspace");
+    if (!workspace) return nil;
+    id allApplications = lara_msg0(workspace, @"allApplications");
+    if ([allApplications isKindOfClass:[NSArray class]]) {
+        for (id candidate in (NSArray *)allApplications) {
+            NSString *candidateID = lara_string(lara_value(candidate, @"bundleIdentifier"));
+            if ([candidateID isEqualToString:bundleID]) return candidate;
+        }
+    }
+    SEL enumerateSelector = NSSelectorFromString(@"enumerateApplicationsOfType:block:");
+    if ([workspace respondsToSelector:enumerateSelector]) {
+        __block id found = nil;
+        void (^block)(id) = ^(id candidate) {
+            if (found) return;
+            NSString *candidateID = lara_string(lara_value(candidate, @"bundleIdentifier"));
+            if ([candidateID isEqualToString:bundleID]) found = candidate;
+        };
+        ((void (*)(id, SEL, NSUInteger, id))objc_msgSend)(workspace, enumerateSelector, 0, block);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static BOOL lara_proxy_installed(id proxy)
+{
+    if (!proxy) return NO;
+    if (lara_bool(lara_value(proxy, @"isPlaceholder"))) return NO;
+    id value = lara_value(proxy, @"isInstalled");
+    if (value && ![value isKindOfClass:[NSNull class]]) return lara_bool(value);
+    return YES;
 }
 
 static NSDictionary *lara_entry_from_history_row(id row, long long adamID, NSString *bundleID)
@@ -771,8 +989,7 @@ static BOOL lara_try_storekit_ui(long long adamID, long long externalVersionID, 
             lara_log(@"StoreKitUI created no purchases");
             return NO;
         }
-        id accountIdentifier = lara_dsid_from_account(activeAccount);
-        if (!accountIdentifier) accountIdentifier = lara_first_value(activeAccount, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]);
+        id accountIdentifier = lara_account_identifier(activeAccount);
         NSNumber *ownerDSID = entry[@"ownerAccountDSID"];
         NSArray *capabilities = entry[@"requiredCapabilities"];
         BOOL usesLocalRedownload = [entry[@"redownloadParameters"] isKindOfClass:[NSDictionary class]] && [(NSDictionary *)entry[@"redownloadParameters"] count] > 0;
@@ -865,8 +1082,7 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
         if ([capabilities isKindOfClass:[NSArray class]]) lara_set_object(purchase, @"setRequiredCapabilities:", capabilities);
         if ([ownerDSID longLongValue] > 0) lara_set_object(purchase, @"setOwnerAccountDSID:", ownerDSID);
         lara_set_bool(purchase, @"setUsesLocalRedownloadParametersIfPossible:", usesLocalRedownload);
-        id accountIdentifier = lara_dsid_from_account(activeAccount);
-        if (!accountIdentifier) accountIdentifier = lara_first_value(activeAccount, @[@"uniqueIdentifier", @"dsid", @"DSID", @"accountIdentifier"]);
+        id accountIdentifier = lara_account_identifier(activeAccount);
         if (accountIdentifier) lara_set_object(purchase, @"setAccountIdentifier:", accountIdentifier);
         id request = lara_msg1((id)[requestClass alloc], @"initWithPurchases:", @[purchase]);
         if (!request) return NO;
@@ -1116,10 +1332,7 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
 {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         id proxy = lara_application_proxy(bundleID);
-        BOOL installed = proxy ? lara_bool(lara_value(proxy, @"isInstalled")) : NO;
-        if (proxy && !lara_bool(lara_value(proxy, @"isPlaceholder"))) {
-            if (lara_value(proxy, @"bundleIdentifier")) installed = YES;
-        }
+        BOOL installed = lara_proxy_installed(proxy);
         NSString *version = proxy ? lara_string(lara_value(proxy, @"shortVersionString")) : nil;
         long long externalID = proxy ? lara_long_long(lara_value(proxy, @"externalVersionIdentifier")) : 0;
         NSString *bundlePath = nil;
@@ -1138,6 +1351,14 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
                 if (metadataID > 0) externalID = metadataID;
             }
         }
+        static NSString *lastState = nil;
+        NSString *state = [NSString stringWithFormat:@"%@|%lld|%d", bundleID, externalID, installed];
+        @synchronized([LaraAppDowngrade class]) {
+            if (![state isEqualToString:lastState]) {
+                lastState = state;
+                lara_log(@"install state bundle=%@ version=%@ externalID=%lld installed=%d proxy=%@", bundleID, version ?: @"", externalID, installed, proxy ? @"YES" : @"NO");
+            }
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(version ?: @"", externalID, installed);
         });
@@ -1153,6 +1374,8 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
         return;
     }
     lara_log(@"starting downgrade request adamID=%lld externalID=%lld bundleID=%@", adamID, externalVersionID, bundleID);
+    lara_log_entitlements();
+    lara_log_account_files();
     lara_query_purchased_entry(adamID, bundleID, ^(NSDictionary *entry, NSError *historyError) {
         lara_load_store();
         id activeAccount = lara_active_store_account();
@@ -1160,7 +1383,8 @@ static BOOL lara_try_store_services(long long adamID, long long externalVersionI
             lara_log(@"continuing without resolved store account");
         }
         id proxy = lara_application_proxy(bundleID);
-        BOOL installed = proxy ? lara_bool(lara_value(proxy, @"isInstalled")) : NO;
+        BOOL installed = lara_proxy_installed(proxy);
+        lara_log(@"app proxy=%@ installed=%d", proxy ? NSStringFromClass([proxy class]) : @"nil", installed);
         NSDictionary *redownloadParameters = [entry[@"redownloadParameters"] isKindOfClass:[NSDictionary class]] ? entry[@"redownloadParameters"] : @{};
         if (entry) {
             lara_log(@"purchase history entry found params=%lu owner=%lld", (unsigned long)redownloadParameters.count, [entry[@"ownerAccountDSID"] longLongValue]);
