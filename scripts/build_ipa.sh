@@ -7,33 +7,18 @@ mkdir -p build
 echo "Build Started!"
 echo
 
-if command -v xcpretty >/dev/null 2>&1; then
-  xcodebuild \
-    -project lara.xcodeproj \
-    -scheme lara \
-    -configuration Debug \
-    -sdk iphoneos \
-    -arch arm64e \
-    CODE_SIGNING_ALLOWED=NO \
-    CODE_SIGNING_REQUIRED=NO \
-    CODE_SIGN_IDENTITY="" \
-    CODE_SIGN_ENTITLEMENTS="Config/lara.entitlements" \
-    archive \
-    -archivePath "$PWD/build/lara.xcarchive" 2>&1 | tee build/xcodebuild.log | xcpretty
-else
-  xcodebuild \
-    -project lara.xcodeproj \
-    -scheme lara \
-    -configuration Debug \
-    -sdk iphoneos \
-    -arch arm64e \
-    CODE_SIGNING_ALLOWED=NO \
-    CODE_SIGNING_REQUIRED=NO \
-    CODE_SIGN_IDENTITY="" \
-    CODE_SIGN_ENTITLEMENTS="Config/lara.entitlements" \
-    archive \
-    -archivePath "$PWD/build/lara.xcarchive" 2>&1 | tee build/xcodebuild.log
-fi
+xcodebuild \
+  -project lara.xcodeproj \
+  -scheme lara \
+  -configuration Debug \
+  -sdk iphoneos \
+  -arch arm64e \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  CODE_SIGN_ENTITLEMENTS="Config/lara.entitlements" \
+  archive \
+  -archivePath "$PWD/build/lara.xcarchive" 2>&1 | tee build/xcodebuild.log
 
 APP_PATH="$PWD/build/lara.xcarchive/Products/Applications/lara.app"
 if [ ! -d "$APP_PATH" ]; then
