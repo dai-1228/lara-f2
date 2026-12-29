@@ -693,6 +693,11 @@ static BOOL LaraParseRange(NSString *header, uint64_t size, uint64_t *outStart, 
         self.listenFD = fd;
         self.port = ntohs(addr.sin_port);
         self.runtimeRoot = [[NSBundle mainBundle] URLForResource:@"SAPRuntime" withExtension:nil];
+        if (!self.runtimeRoot) {
+            // Xcode's synchronized folder copies SAPRuntime's files directly
+            // into the bundle root instead of preserving the directory.
+            self.runtimeRoot = [[NSBundle mainBundle] resourceURL];
+        }
         self.started = YES;
         LaraCoreLog(@"local server ready port=%u", (unsigned)self.port);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
