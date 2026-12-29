@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Combine
 import _AVKit_SwiftUI
 
 enum santanderpreview {
@@ -16,40 +17,90 @@ enum santanderpreview {
     case error(String)
 }
 
+final class santanderfilemodel: ObservableObject {
+    @Published var preview: santanderpreview = .loading
+    @Published var text: String = ""
+    @Published var original: String = ""
+    @Published var editable: Bool = false
+    @Published var exporturl: URL?
+
+    private var token = UUID()
+
+    func load(item: santanderitem, readsbx: Bool) {
+        let token = UUID()
+        self.token = token
+        preview = .loading
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loaded = santanderfs.loadfile(item: item, readsbx: readsbx)
+            let outurl = santanderfs.preparetemp(item: item, readsbx: readsbx, maxbytes: 128 * 1024 * 1024)
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.token == token else { return }
+                self.preview = loaded.preview
+                self.text = loaded.text
+                self.original = loaded.text
+                self.editable = loaded.editable
+                self.exporturl = outurl
+            }
+        }
+    }
+
+    func cancel() {
+        token = UUID()
+    }
+}
+
 struct santanderfileview: View {
     let item: santanderitem
     let readsbx: Bool
     let writevfs: Bool
 
-    @State private var preview: santanderpreview = .loading
+    @StateObject private var model = santanderfilemodel()
     @State private var editing = false
-    @State private var editable = false
-    @State private var text = ""
-    @State private var original = ""
     @State private var query = ""
     @State private var msg: santandermsg?
-    @State private var exporturl: URL?
     @State private var showexport = false
 
     var body: some View {
         Group {
-            switch preview {
+            switch model.preview {
             case .loading:
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             case let .text(value, canedit):
                 if editing && canedit {
-                    TextEditor(text: $text)
+                    TextEditor(text: $model.text)
                         .font(.system(.body, design: .monospaced))
                         .padding(.horizontal, 4)
                 } else {
-                    ScrollView {
-                        Text(highlighted(text: value, query: query))
-                            .font(.system(.body, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
-                            .textSelection(.enabled)
+                    VStack(spacing: 0) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundColor(.secondary)
+                            TextField("Search in file", text: $query)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            if !query.isEmpty {
+                                Button {
+                                    query = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        Divider()
+                        ScrollView {
+                            Text(highlighted(text: value, query: query))
+                                .font(.system(.body, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding()
+                                .textSelection(.enabled)
+                        }
                     }
                 }
 
@@ -78,12 +129,11 @@ struct santanderfileview: View {
             }
         }
         .navigationTitle(item.name)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always))
         .onAppear {
-            load()
+            model.load(item: item, readsbx: readsbx)
         }
         .onDisappear {
-            cleanup()
+            model.cancel()
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -97,7 +147,7 @@ struct santanderfileview: View {
                     }
                 }
 
-                if exporturl != nil {
+                if model.exporturl != nil {
                     Button {
                         showexport = true
                     } label: {
@@ -111,7 +161,7 @@ struct santanderfileview: View {
         }
         .fileExporter(
             isPresented: $showexport,
-            document: santanderfiledoc(url: exporturl ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("empty")),
+            document: santanderfiledoc(url: model.exporturl ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("empty")),
             contentType: item.type ?? .data,
             defaultFilename: item.name
         ) { result in
@@ -122,7 +172,7 @@ struct santanderfileview: View {
     }
 
     private var caneditfile: Bool {
-        switch preview {
+        switch model.preview {
         case let .text(_, canedit):
             return canedit && (readsbx || writevfs)
         default:
@@ -130,32 +180,13 @@ struct santanderfileview: View {
         }
     }
 
-    private func load() {
-        preview = .loading
-        let item = item
-        let readsbx = readsbx
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let loaded = santanderfs.loadfile(item: item, readsbx: readsbx)
-            let outurl = santanderfs.preparetemp(item: item, readsbx: readsbx, maxbytes: 128 * 1024 * 1024)
-
-            DispatchQueue.main.async {
-                preview = loaded.preview
-                text = loaded.text
-                original = loaded.text
-                editable = loaded.editable
-                exporturl = outurl
-            }
-        }
-    }
-
     private func startedit() {
-        guard editable else {
+        guard model.editable else {
             msg = santandermsg(title: "Edit Unavailable", text: "This file type isn't editable in the viewer.")
             return
         }
         editing = true
-        text = original
+        model.text = model.original
     }
 
     private func save() {
@@ -164,7 +195,7 @@ struct santanderfileview: View {
         if item.path.hasSuffix(".plist") {
             do {
                 let obj = try PropertyListSerialization.propertyList(
-                    from: Data(text.utf8),
+                    from: Data(model.text.utf8),
                     options: [],
                     format: nil
                 )
@@ -182,17 +213,17 @@ struct santanderfileview: View {
                 return
             }
         } else {
-            data = Data(text.utf8)
+            data = Data(model.text.utf8)
         }
-        
+
         let ok = santanderfs.writefile(path: item.path, data: data, readsbx: readsbx, writevfs: writevfs)
         if ok {
             editing = false
-            original = text
-            preview = .text(text, true)
+            model.original = model.text
+            model.preview = .text(model.text, true)
             msg = santandermsg(title: "Saved", text: "File updated.")
             if !readsbx {
-                exporturl = santanderfs.preparetemp(item: item, readsbx: readsbx, maxbytes: 128 * 1024 * 1024)
+                model.exporturl = santanderfs.preparetemp(item: item, readsbx: readsbx, maxbytes: 128 * 1024 * 1024)
             }
         } else {
             msg = santandermsg(title: "Save Failed", text: writevfs ? "VFS overwrite failed." : "Unable to write file.")
@@ -217,16 +248,6 @@ struct santanderfileview: View {
             scan = found.upperBound..<text.endIndex
         }
         return out
-    }
-
-    private func cleanup() {
-        if case let .media(url) = preview, url.path.hasPrefix(NSTemporaryDirectory()) {
-            try? FileManager.default.removeItem(at: url)
-        }
-        guard let exporturl else { return }
-        if exporturl.path.hasPrefix(NSTemporaryDirectory()) {
-            try? FileManager.default.removeItem(at: exporturl)
-        }
     }
 }
 

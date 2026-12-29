@@ -4,6 +4,12 @@
 <dict>
 	<key>platform-application</key>
 	<true/>
+	<key>application-identifier</key>
+	<string>com.example.calk1.lara</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>com.example.calk1.lara</string>
+	</array>
 	<key>proc_info-allow</key>
 	<true/>
 	<key>com.apple.private.persona-mgmt</key>
@@ -48,5 +54,63 @@
 	<true/>
 	<key>com.apple.developer.kernel.increased-memory-limit</key>
 	<true/>
+	<key>com.apple.private.coreservices.canmaplsdatabase</key>
+	<true/>
+	<key>com.apple.lsapplicationworkspace.rebuildappdatabases</key>
+	<true/>
+	<key>com.apple.itunesstored.private</key>
+	<true/>
+	<key>com.apple.appstored.private</key>
+	<true/>
+	<key>com.apple.private.appstored</key>
+	<array>
+		<string>Purchase</string>
+		<string>Library</string>
+		<string>Personalization</string>
+		<string>Update</string>
+	</array>
+	<key>com.apple.appstored.xpc.updates</key>
+	<true/>
+	<key>com.apple.appstored.update-apps</key>
+	<true/>
+	<key>com.apple.private.accounts.allaccounts</key>
+	<true/>
+	<key>com.apple.accounts.appleaccount.fullaccess</key>
+	<true/>
+	<key>com.apple.accounts.appleidauthentication.defaultaccess</key>
+	<true/>
+	<key>com.apple.authkit.client.internal</key>
+	<true/>
+	<key>com.apple.authkit.client.private</key>
+	<true/>
+	<key>com.apple.private.applemediaservices</key>
+	<true/>
+	<key>com.apple.payment.presentation</key>
+	<true/>
+	<key>com.apple.payment.all-access</key>
+	<true/>
+	<key>com.apple.private.in-app-payments</key>
+	<true/>
+	<key>com.apple.payment.card-on-file</key>
+	<true/>
+	<key>com.apple.private.security.storage.AppDataContainers</key>
+	<true/>
+	<key>com.apple.private.MobileGestalt.AllowedProtectedKeys</key>
+	<array>
+		<string>WiFiAddress</string>
+		<string>WifiAddress</string>
+		<string>WifiAddressData</string>
+		<string>UniqueDeviceID</string>
+	</array>
+	<key>com.apple.security.exception.mach-lookup.global-name</key>
+	<array>
+		<string>com.apple.appstored</string>
+		<string>com.apple.appstored.xpc</string>
+		<string>com.apple.appstored.xpc.request</string>
+		<string>com.apple.appstored.xpc.jobmanager</string>
+		<string>com.apple.appstored.xpc.storequeue</string>
+		<string>com.apple.storekitd</string>
+		<string>com.apple.ak.anisette.xpc</string>
+	</array>
 </dict>
 </plist>

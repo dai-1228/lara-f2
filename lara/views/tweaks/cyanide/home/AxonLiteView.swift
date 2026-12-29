@@ -70,6 +70,10 @@ final class AxonLiteController: ObservableObject {
         status = L("Stopping…")
     }
 
+    func stopSilently() {
+        lock.lock(); flag = false; lock.unlock()
+    }
+
     func resetSelection(mgr: laramgr) {
         CyanideHomeRuntime.runSpringBoard(mgr, name: "Axon Lite reset selection") {
             ch_axonlite_reset_selection()
@@ -103,6 +107,6 @@ struct AxonLiteView: View {
         }
         .navigationTitle("Axon Lite")
         .onAppear { CyanideHomeRuntime.bootstrap() }
-        .onDisappear { controller.stop() }
+        .onDisappear { controller.stopSilently() }
     }
 }

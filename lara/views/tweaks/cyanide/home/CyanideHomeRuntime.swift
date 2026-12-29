@@ -118,6 +118,24 @@ enum CyanideHomeRuntime {
         runSpringBoardWithSession(mgr, name: name, work: { _ in work() }, completion: completion)
     }
 
+    /// Silent variant for tweak helpers that do not show alerts or completion
+    /// UI. Uses the same serial executor and operation gate as runSpringBoard.
+    static func runSpringBoardSilent(_ mgr: laramgr, work: @escaping () -> Bool) {
+        bootstrap()
+        guard mgr.rcready, !mgr.appInBackground, !mgr.lifecycleTeardownInFlight,
+              !mgr.backgroundSuspendInFlight, let proc = mgr.sbProc,
+              !proc.isBroken else { return }
+        let generation = mgr.lifecycleGeneration
+        springBoardQueue.async {
+            guard mgr.lifecycleGeneration == generation, !proc.isBroken else { return }
+            guard ch_remote_begin_operation() else { return }
+            defer { ch_remote_end_operation() }
+            guard mgr.lifecycleGeneration == generation, !proc.isBroken else { return }
+            ch_remote_set_session(proc)
+            _ = work()
+        }
+    }
+
     static func runIntSpringBoard(_ mgr: laramgr, name: String,
                                   work: @escaping () -> Int,
                                   completion: @escaping (Int) -> Void) {

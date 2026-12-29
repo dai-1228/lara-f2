@@ -100,6 +100,12 @@ final class santandernav: ObservableObject {
         root = item
         stack.removeAll()
     }
+
+    func push(_ item: santanderitem) {
+        if stack.last?.path == item.path { return }
+        if stack.contains(where: { $0.path == item.path }) { return }
+        stack.append(item)
+    }
 }
 
 extension UIViewController {
