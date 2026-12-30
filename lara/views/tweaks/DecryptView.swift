@@ -227,6 +227,7 @@ struct DecryptView: View {
             do {
                 try fm.createDirectory(atPath: payloadDir, withIntermediateDirectories: true)
             } catch {
+                cleanupWork()
                 DispatchQueue.main.async {
                     decryptingbid = nil
                     errormsg = "Failed to create work directory: \(error.localizedDescription)"
@@ -247,7 +248,11 @@ struct DecryptView: View {
                 cleanupWork()
                 DispatchQueue.main.async {
                     decryptingbid = nil
-                    errormsg = "Decryption failed: \(failCount) binary(ies) failed, \(remaining) still encrypted. Check log."
+                    if remaining < 0 {
+                        errormsg = "Decryption verification failed: \(failCount) binary(ies) failed and bundle verification was incomplete. Check log."
+                    } else {
+                        errormsg = "Decryption failed: \(failCount) binary(ies) failed, \(remaining) still encrypted. Check log."
+                    }
                     laramgr.shared.logmsg("(decrypt) aborting IPA: failed=\(failCount) remaining=\(remaining)")
                 }
                 return
@@ -320,7 +325,7 @@ struct AppRow: View {
                     case .unencrypted:
                         Text("Unencrypted").font(.caption2).foregroundStyle(.green)
                     case .unknown:
-                        Text("Not eligible").font(.caption2).foregroundStyle(.gray)
+                        Text("Unknown").font(.caption2).foregroundStyle(.gray)
                     }
                 }
             }
