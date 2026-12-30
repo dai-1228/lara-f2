@@ -27,7 +27,6 @@ struct DecryptView: View {
     @State private var apps: [DecryptApp] = []
     @State private var decryptingbid: String? = nil
     @State private var errormsg: String? = nil
-    @State private var pendingdecrypt: DecryptApp? = nil
 
     private let documentspath = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first ?? ""
 
@@ -90,18 +89,6 @@ struct DecryptView: View {
                 }
             }
             if mgr.sbxready { loadApps() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            if let app = pendingdecrypt {
-                pendingdecrypt = nil
-                let pid = find_process_pid(app.executable)
-                if pid > 0 {
-                    doDecrypt(app, pid: pid)
-                } else {
-                    errormsg = "App is not running, try again."
-                    decryptingbid = nil
-                }
-            }
         }
         .onChange(of: mgr.sbxready) { ready in
             if ready { loadApps() } else { apps.removeAll() }
@@ -168,8 +155,7 @@ struct DecryptView: View {
     }
 
     func startDecrypt(_ app: DecryptApp) {
-        guard decryptingbid == nil && pendingdecrypt == nil else { return }
-        guard mgr.dsready else { errormsg = "Kernel R/W not ready, run the exploit first."; return }
+        guard decryptingbid == nil else { return }
         guard mgr.sbxready else { errormsg = "Sandbox not escaped."; return }
 
         let appurl = URL(fileURLWithPath: app.bundlePath)
@@ -194,62 +180,19 @@ struct DecryptView: View {
     }
 
     func runDecrypt(_ app: DecryptApp) {
+        guard decryptingbid == nil else { return }
         errormsg = nil
         decryptingbid = app.bundleID
-
-        let pid = find_process_pid(app.executable)
-        if pid > 0 {
-            doDecrypt(app, pid: pid)
-        } else {
-            pendingdecrypt = app
-
-            var bgTask: UIBackgroundTaskIdentifier = .invalid
-            bgTask = UIApplication.shared.beginBackgroundTask(withName: "AutoResumeDecrypt") {
-                UIApplication.shared.endBackgroundTask(bgTask)
-            }
-
-            let ret = launch_app(app.bundleID)
-            guard ret == 0 else {
-                UIApplication.shared.endBackgroundTask(bgTask)
-                pendingdecrypt = nil
-                decryptingbid = nil
-                errormsg = "Could not launch app. Open it manually."
-                return
-            }
-
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.5) {
-                launch_app(Bundle.main.bundleIdentifier!)
-                usleep(500000)
-
-                if self.pendingdecrypt != nil {
-                    self.pendingdecrypt = nil
-                    let foundPid = find_process_pid(app.executable)
-                    if foundPid > 0 {
-                        DispatchQueue.main.async {
-                            self.doDecrypt(app, pid: foundPid)
-                        }
-                    } else {
-                        DispatchQueue.main.async {
-                            self.decryptingbid = nil
-                            self.errormsg = "Process not found after launch. Try manually."
-                        }
-                    }
-                }
-
-                DispatchQueue.main.async {
-                    UIApplication.shared.endBackgroundTask(bgTask)
-                }
-            }
-        }
+        doDecrypt(app)
     }
 
-    func doDecrypt(_ app: DecryptApp, pid: pid_t) {
+    func doDecrypt(_ app: DecryptApp) {
         let appName = (app.bundlePath as NSString).lastPathComponent
         let ipaName = app.name
             .replacingOccurrences(of: " ", with: "")
             .replacingOccurrences(of: "\t", with: "")
             .appending(".ipa")
-        let workDir = documentspath + "/Decrypted/.tmp_" + app.bundleID
+        let workDir = documentspath + "/Decrypted/.tmp_" + UUID().uuidString
         let destAppPath = workDir + "/" + appName
         let payloadDir = workDir + "/Payload"
         let payloadAppPath = payloadDir + "/" + appName
@@ -259,63 +202,61 @@ struct DecryptView: View {
 
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
-
-            try? fm.removeItem(atPath: workDir)
-            try? fm.createDirectory(atPath: payloadDir, withIntermediateDirectories: true)
-
-            guard let enumerator = fm.enumerator(atPath: app.bundlePath) else {
-                DispatchQueue.main.async {
-                    decryptingbid = nil
-                    errormsg = "Failed to enumerate bundle for copy"
-                    laramgr.shared.logmsg("(decrypt) cannot enumerate \(app.bundlePath)")
-                }
-                return
-            }
-
-            for case let subpath as String in enumerator {
-                let src = (app.bundlePath as NSString).appendingPathComponent(subpath)
-                let dst = (destAppPath as NSString).appendingPathComponent(subpath)
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: src, isDirectory: &isDir) else { continue }
-                if isDir.boolValue {
-                    try? fm.createDirectory(atPath: dst, withIntermediateDirectories: true)
-                } else {
-                    try? fm.copyItem(atPath: src, toPath: dst)
-                }
-            }
-
-            let mainBinary = destAppPath + "/" + app.executable
-            let mainRet = decrypt_binary_pid((app.bundlePath + "/" + app.executable), pid, mainBinary)
-            guard mainRet == 0 else {
-                DispatchQueue.main.async {
-                    decryptingbid = nil
-                    errormsg = "Failed to decrypt main binary"
-                    laramgr.shared.logmsg("(decrypt) main binary decrypt failed")
-                }
-                return
-            }
-
-            let srcFrameworks = app.bundlePath + "/Frameworks"
-            var srcFwSt = stat()
-            if stat(srcFrameworks, &srcFwSt) == 0 {
-                let frameworksPath = destAppPath + "/Frameworks"
-                let frameworks = (try? fm.contentsOfDirectory(atPath: frameworksPath)) ?? []
-                for fw in frameworks where fw.hasSuffix(".framework") {
-                    let fwName = (fw as NSString).deletingPathExtension
-                    let fwBinary = frameworksPath + "/" + fw + "/" + fwName
-                    if !fm.fileExists(atPath: fwBinary) { continue }
-                    if is_encrypted_path(fwBinary) > 0 {
-                        let fwRet = decrypt_binary_pid(fwBinary, pid, fwBinary)
-                        if fwRet != 0 {
-                            laramgr.shared.logmsg("(decrypt) framework \(fwName) decrypt failed")
-                        }
+            let cleanupWork: () -> Void = {
+                if fm.fileExists(atPath: workDir) {
+                    do {
+                        try fm.removeItem(atPath: workDir)
+                    } catch {
+                        laramgr.shared.logmsg("(decrypt) cleanup failed: \(error.localizedDescription)")
                     }
                 }
+            }
+
+            if fm.fileExists(atPath: workDir) {
+                do {
+                    try fm.removeItem(atPath: workDir)
+                } catch {
+                    DispatchQueue.main.async {
+                        decryptingbid = nil
+                        errormsg = "Failed to clean previous work directory: \(error.localizedDescription)"
+                        laramgr.shared.logmsg("(decrypt) pre-clean failed: \(error.localizedDescription)")
+                    }
+                    return
+                }
+            }
+            do {
+                try fm.createDirectory(atPath: payloadDir, withIntermediateDirectories: true)
+            } catch {
+                DispatchQueue.main.async {
+                    decryptingbid = nil
+                    errormsg = "Failed to create work directory: \(error.localizedDescription)"
+                    laramgr.shared.logmsg("(decrypt) workdir failed: \(error.localizedDescription)")
+                }
+                return
+            }
+
+            var decCount: Int32 = 0
+            var plainCount: Int32 = 0
+            var failCount: Int32 = 0
+            let ret = decrypt_bundle_machos_mremap(app.bundlePath, destAppPath,
+                                                   &decCount, &plainCount, &failCount)
+            let remaining = count_encrypted_machos_in_bundle(destAppPath)
+            laramgr.shared.logmsg("(decrypt) bundle result ret=\(ret) decrypted=\(decCount) plain=\(plainCount) failed=\(failCount) remaining=\(remaining)")
+
+            guard ret == 0 && failCount == 0 && remaining == 0 else {
+                cleanupWork()
+                DispatchQueue.main.async {
+                    decryptingbid = nil
+                    errormsg = "Decryption failed: \(failCount) binary(ies) failed, \(remaining) still encrypted. Check log."
+                    laramgr.shared.logmsg("(decrypt) aborting IPA: failed=\(failCount) remaining=\(remaining)")
+                }
+                return
             }
 
             do {
                 try fm.moveItem(atPath: destAppPath, toPath: payloadAppPath)
             } catch {
+                cleanupWork()
                 DispatchQueue.main.async {
                     decryptingbid = nil
                     errormsg = "Failed to move app bundle: \(error.localizedDescription)"
@@ -330,6 +271,7 @@ struct DecryptView: View {
                     to: URL(fileURLWithPath: ipaPath)
                 )
             } catch {
+                cleanupWork()
                 DispatchQueue.main.async {
                     decryptingbid = nil
                     errormsg = "Failed to create ipa: \(error.localizedDescription)"
@@ -338,7 +280,7 @@ struct DecryptView: View {
                 return
             }
 
-            try? fm.removeItem(atPath: workDir)
+            cleanupWork()
 
             DispatchQueue.main.async {
                 decryptingbid = nil
@@ -397,7 +339,7 @@ struct AppRow: View {
                     if isdecrypting { ProgressView() }
                     else { Text("Decrypt") }
                 }
-                .disabled(true)
+                .disabled(isdecrypting)
             case .unencrypted:
                 Image(systemName: "checkmark.circle").foregroundColor(.green)
             }
