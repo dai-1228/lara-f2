@@ -204,7 +204,12 @@ final class DecryptRunCoordinator: ObservableObject {
         log("job \(short(jobID)) start bundle=\(app.bundleID)")
 
         let existingPid = find_process_pid(app.executable)
-        log("job \(short(jobID)) existing pid=\(existingPid); launching \(app.bundleID) to ensure loaded")
+        if existingPid > 0 {
+            log("job \(short(jobID)) using existing pid=\(existingPid); not launching \(app.bundleID)")
+            doDecrypt(app, pid: existingPid, jobID: jobID)
+            return
+        }
+        log("job \(short(jobID)) \(app.bundleID) not running; launching")
         pendingApp = app
         pendingJobID = jobID
         statusText = "Waiting for \(app.name) to launch..."
@@ -290,10 +295,34 @@ final class DecryptRunCoordinator: ObservableObject {
         if pid > 0 {
             doDecrypt(app, pid: pid, jobID: jobID)
         } else {
-            let message = reason == "didBecomeActive"
-                ? "App is not running, try again."
-                : "Process not found after launch. Try manually."
-            finishJob(jobID, error: message, logReason: "pid_missing_\(reason)")
+            // Returning from the launched app fires didBecomeActive before the
+            // kernel carrier resumes; find_process_pid can transiently return
+            // -1. Retry for a few seconds instead of failing the job.
+            waitForPid(jobID: jobID, app: app, attempt: 0, reason: reason)
+        }
+    }
+
+    private func waitForPid(jobID: UUID, app: DecryptApp, attempt: Int, reason: String) {
+        guard activeJobID == jobID, decryptStartedJobID != jobID else { return }
+        if attempt >= 40 {
+            finishJob(jobID, error: "App is not running, try again.", logReason: "pid_missing_\(reason)")
+            return
+        }
+        if attempt == 0 || attempt % 4 == 0 {
+            log("job \(short(jobID)) waiting for pid after \(reason) (attempt \(attempt))")
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self = self else { return }
+            let pid = find_process_pid(app.executable)
+            DispatchQueue.main.async {
+                guard self.activeJobID == jobID, self.decryptStartedJobID != jobID else { return }
+                if pid > 0 {
+                    self.log("job \(self.short(jobID)) pid found=\(pid) after wait")
+                    self.doDecrypt(app, pid: pid, jobID: jobID)
+                } else {
+                    self.waitForPid(jobID: jobID, app: app, attempt: attempt + 1, reason: reason)
+                }
+            }
         }
     }
 
