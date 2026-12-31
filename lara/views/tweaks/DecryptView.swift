@@ -203,12 +203,8 @@ final class DecryptRunCoordinator: ObservableObject {
         statusText = "Preparing \(app.name)..."
         log("job \(short(jobID)) start bundle=\(app.bundleID)")
 
-        let pid = find_process_pid(app.executable)
-        if pid > 0 {
-            doDecrypt(app, pid: pid, jobID: jobID)
-            return
-        }
-
+        let existingPid = find_process_pid(app.executable)
+        log("job \(short(jobID)) existing pid=\(existingPid); launching \(app.bundleID) to ensure loaded")
         pendingApp = app
         pendingJobID = jobID
         statusText = "Waiting for \(app.name) to launch..."
@@ -223,7 +219,16 @@ final class DecryptRunCoordinator: ObservableObject {
 
         let ret = launch_app(app.bundleID)
         guard ret == 0 else {
-            log("job \(short(jobID)) launch failed ret=\(ret)")
+            log("job \(short(jobID)) launch failed ret=\(ret) existingPid=\(existingPid)")
+            if existingPid > 0 {
+                pendingApp = nil
+                pendingJobID = nil
+                recoveryWorkItem?.cancel()
+                recoveryWorkItem = nil
+                endPendingBackgroundTask()
+                doDecrypt(app, pid: existingPid, jobID: jobID)
+                return
+            }
             finishJob(jobID, error: "Could not launch app. Open it manually.", logReason: "launch_failed")
             return
         }
