@@ -26,7 +26,9 @@ struct DecryptView: View {
     @State private var query = ""
     @State private var apps: [DecryptApp] = []
     @State private var decryptingbid: String? = nil
+    @State private var pendingdecrypt: DecryptApp? = nil
     @State private var errormsg: String? = nil
+    @State private var warnmsg: String? = nil
 
     private let documentspath = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first ?? ""
 
@@ -63,6 +65,12 @@ struct DecryptView: View {
                     }
                 }
 
+                if let warning = warnmsg {
+                    Section {
+                        PlainAlert(title: "Note", icon: "exclamationmark.triangle", text: warning, color: .orange)
+                    }
+                }
+
                 Section {
                     if filteredapps.isEmpty {
                         Text(L(query.isEmpty ? "Loading..." : "No matches."))
@@ -90,6 +98,18 @@ struct DecryptView: View {
             }
             if mgr.sbxready { loadApps() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            if let app = pendingdecrypt {
+                pendingdecrypt = nil
+                let pid = find_process_pid(app.executable)
+                if pid > 0 {
+                    doDecrypt(app, pid: pid)
+                } else {
+                    errormsg = "App is not running, try again."
+                    decryptingbid = nil
+                }
+            }
+        }
         .onChange(of: mgr.sbxready) { ready in
             if ready { loadApps() } else { apps.removeAll() }
         }
@@ -98,6 +118,7 @@ struct DecryptView: View {
     func loadApps() {
         guard mgr.sbxready else { return }
         DispatchQueue.global(qos: .userInitiated).async {
+            let started = Date()
             var results: [DecryptApp] = []
             let bundleFolder = "/private/var/containers/Bundle/Application"
 
@@ -150,12 +171,17 @@ struct DecryptView: View {
             }
 
             results.sort { $0.name.lowercased() < $1.name.lowercased() }
-            DispatchQueue.main.async { apps = results }
+            let elapsed = Date().timeIntervalSince(started)
+            DispatchQueue.main.async {
+                apps = results
+                laramgr.shared.logmsg(String(format: "(decrypt) loaded %d apps in %.2fs", results.count, elapsed))
+            }
         }
     }
 
     func startDecrypt(_ app: DecryptApp) {
-        guard decryptingbid == nil else { return }
+        guard decryptingbid == nil && pendingdecrypt == nil else { return }
+        guard mgr.dsready else { errormsg = "Kernel R/W not ready, run the exploit first."; return }
         guard mgr.sbxready else { errormsg = "Sandbox not escaped."; return }
 
         let appurl = URL(fileURLWithPath: app.bundlePath)
@@ -182,11 +208,56 @@ struct DecryptView: View {
     func runDecrypt(_ app: DecryptApp) {
         guard decryptingbid == nil else { return }
         errormsg = nil
+        warnmsg = nil
         decryptingbid = app.bundleID
-        doDecrypt(app)
+
+        let pid = find_process_pid(app.executable)
+        if pid > 0 {
+            doDecrypt(app, pid: pid)
+        } else {
+            pendingdecrypt = app
+
+            var bgTask: UIBackgroundTaskIdentifier = .invalid
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "AutoResumeDecrypt") {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
+
+            let ret = launch_app(app.bundleID)
+            guard ret == 0 else {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                pendingdecrypt = nil
+                decryptingbid = nil
+                errormsg = "Could not launch app. Open it manually."
+                return
+            }
+
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.5) {
+                launch_app(Bundle.main.bundleIdentifier!)
+                usleep(500000)
+
+                if self.pendingdecrypt != nil {
+                    self.pendingdecrypt = nil
+                    let foundPid = find_process_pid(app.executable)
+                    if foundPid > 0 {
+                        DispatchQueue.main.async {
+                            self.doDecrypt(app, pid: foundPid)
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            self.decryptingbid = nil
+                            self.errormsg = "Process not found after launch. Try manually."
+                        }
+                    }
+                }
+
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                }
+            }
+        }
     }
 
-    func doDecrypt(_ app: DecryptApp) {
+    func doDecrypt(_ app: DecryptApp, pid: pid_t) {
         let appName = (app.bundlePath as NSString).lastPathComponent
         let ipaName = app.name
             .replacingOccurrences(of: " ", with: "")
@@ -239,10 +310,11 @@ struct DecryptView: View {
             var decCount: Int32 = 0
             var plainCount: Int32 = 0
             var failCount: Int32 = 0
-            let ret = decrypt_bundle_machos_mremap(app.bundlePath, destAppPath,
-                                                   &decCount, &plainCount, &failCount)
+            var dropCount: Int32 = 0
+            let ret = decrypt_bundle_machos_mremap(app.bundlePath, destAppPath, pid,
+                                                   &decCount, &plainCount, &failCount, &dropCount)
             let remaining = count_encrypted_machos_in_bundle(destAppPath)
-            laramgr.shared.logmsg("(decrypt) bundle result ret=\(ret) decrypted=\(decCount) plain=\(plainCount) failed=\(failCount) remaining=\(remaining)")
+            laramgr.shared.logmsg("(decrypt) bundle result ret=\(ret) decrypted=\(decCount) plain=\(plainCount) failed=\(failCount) dropped=\(dropCount) remaining=\(remaining)")
 
             guard ret == 0 && failCount == 0 && remaining == 0 else {
                 cleanupWork()
@@ -289,6 +361,9 @@ struct DecryptView: View {
 
             DispatchQueue.main.async {
                 decryptingbid = nil
+                if dropCount > 0 {
+                    warnmsg = "IPA saved. Left out \(dropCount) app extension(s) that iOS blocked from decrypting."
+                }
                 laramgr.shared.logmsg("(decrypt) ipa saved to \(ipaPath)")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     presentShareSheet(with: URL(fileURLWithPath: ipaPath))
