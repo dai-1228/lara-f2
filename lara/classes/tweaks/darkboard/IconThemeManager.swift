@@ -709,10 +709,16 @@ final class IconThemeManager: ObservableObject {
     }
 
     func unzipFile(at source: URL, to destination: URL) throws {
-        try FileManager.default.createDirectory(
+        let fm = FileManager.default
+        if (try? fm.destinationOfSymbolicLink(atPath: destination.path)) != nil {
+            throw ZipError.corruptArchive("(zip) destination is a symlink")
+        }
+        try fm.createDirectory(
             at: destination,
             withIntermediateDirectories: true
         )
+        let destStd = destination.standardizedFileURL.path
+        let destResolved = destination.resolvingSymlinksInPath().standardizedFileURL.path
 
         let archive = try ZipArchive(data: try Data(contentsOf: source))
         unzip_logmsg("zip entries: \(archive.entries.count)")
@@ -721,18 +727,52 @@ final class IconThemeManager: ObservableObject {
             unzip_logmsg("entry: \(entry.path)")
 
             let normalizedPath = entry.path.replacingOccurrences(of: "\\", with: "/")
-            let outputURL = destination.appendingPathComponent(normalizedPath)
-
-            unzip_logmsg("output: \(outputURL.path)")
-
-            guard !normalizedPath.contains("..") else {
-                unzip_logmsg("skip path traversal: \(normalizedPath)")
+            let checkPath = normalizedPath.hasSuffix("/")
+                ? String(normalizedPath.dropLast()) : normalizedPath
+            let parts = checkPath.split(separator: "/", omittingEmptySubsequences: false)
+            guard !checkPath.isEmpty,
+                  !normalizedPath.hasPrefix("/"),
+                  !normalizedPath.unicodeScalars.contains(where: {
+                      $0.value == 0 || $0.value < 0x20 || $0.value == 0x7f
+                  }),
+                  !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+                unzip_logmsg("skip unsafe path: \(normalizedPath)")
                 continue
             }
 
+            let outputURL = destination.appendingPathComponent(normalizedPath)
+            let outStd = outputURL.standardizedFileURL.path
+            let outResolved = outputURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard outStd.hasPrefix(destStd + "/"),
+                  outResolved.hasPrefix(destResolved + "/") else {
+                unzip_logmsg("skip escaping path: \(normalizedPath)")
+                continue
+            }
+
+            var unsafeSymlink = false
+            var prefixURL = destination
+            for part in parts.dropLast() {
+                prefixURL.appendPathComponent(String(part))
+                if fm.fileExists(atPath: prefixURL.path),
+                   (try? fm.destinationOfSymbolicLink(atPath: prefixURL.path)) != nil {
+                    unsafeSymlink = true
+                    break
+                }
+            }
+            if fm.fileExists(atPath: outputURL.path),
+               (try? fm.destinationOfSymbolicLink(atPath: outputURL.path)) != nil {
+                unsafeSymlink = true
+            }
+            guard !unsafeSymlink else {
+                unzip_logmsg("skip symlink path: \(normalizedPath)")
+                continue
+            }
+
+            unzip_logmsg("output: \(outputURL.path)")
+
             if entry.isDirectory {
                 do {
-                    try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
+                    try fm.createDirectory(at: outputURL, withIntermediateDirectories: true)
                 } catch {
                     unzip_logmsg("mkdir fail: \(error.localizedDescription)")
                 }
@@ -740,11 +780,11 @@ final class IconThemeManager: ObservableObject {
             } else {
 
                 do {
-                    try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fm.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                     let extracted = try archive.extract(entry)
                     unzip_logmsg("extracted size: \(extracted.count)")
                     
-                    try extracted.write(to: outputURL)
+                    try extracted.write(to: outputURL, options: .atomic)
                     unzip_logmsg("wrote to file")
                 } catch { unzip_logmsg("extract fail: \(entry.path) to \(error.localizedDescription)") }
             }

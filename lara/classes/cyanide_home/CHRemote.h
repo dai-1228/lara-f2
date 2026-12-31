@@ -39,6 +39,7 @@
 #define r_last_main_ok ch_r_last_main_ok
 #define r_last_main_sent ch_r_last_main_sent
 #define r_msg ch_r_msg
+#define r_msg_timeout ch_r_msg_timeout
 #define r_msg2 ch_r_msg2
 #define r_msg2_main ch_r_msg2_main
 #define r_msg2_main_async ch_r_msg2_main_async
@@ -74,11 +75,51 @@ NS_ASSUME_NONNULL_BEGIN
 // (normally mgr.sbProc). Pass nil to clear.
 void ch_remote_set_session(RemoteCall * _Nullable proc);
 RemoteCall * _Nullable ch_remote_get_session(void);
+// Strong (+1 retained) snapshot; safe across concurrent detach/destroy.
+RemoteCall * _Nullable ch_remote_copy_session(void) __attribute__((ns_returns_retained));
 bool ch_remote_session_is_broken(void);
+// Begin an admitted operation on the shared session. The returned token holds
+// a +1 retain on the RemoteCall (opaque so ARC callers do not accidentally
+// over-release it) until ch_remote_end_session_operation(). Lifecycle
+// teardown's drain waits for this operation, so the session cannot be destroyed
+// while the token is live. Individual RPCs remain serialized by gRemoteCallLock.
+void * _Nullable ch_remote_begin_session_operation(uint64_t * _Nullable outSessionID);
+// Cleanup-only admission: allowed while lifecycle drain is active (so SB
+// cancel/release can run before detach), but still rejected once quiesced.
+void * _Nullable ch_remote_begin_cleanup_session_operation(uint64_t * _Nullable outSessionID);
+void ch_remote_end_session_operation(void * _Nullable token);
+RemoteCall * _Nullable ch_remote_session_from_token(void * _Nullable token);
+// Target identity captured when the operation token was created. The
+// generation survives a same-SpringBoard background/foreground rebind; a new
+// SpringBoard process gets a new generation.
+void ch_remote_session_operation_target(void * _Nullable token,
+                                        int * _Nullable outPid,
+                                        uint64_t * _Nullable outGeneration);
+// True only while the token's session is still the bound CHRemote session and
+// has the same attach-generation id captured at begin time.
+bool ch_remote_session_operation_is_current(void * _Nullable token, uint64_t sessionID);
+// Nonblocking, lock-only session state query for diagnostics: 0=nil,
+// 1=ready, 2=broken, 3=quiesced. Never takes gRemoteCallLock or an op token.
+int ch_remote_session_state(void);
+// Nonblocking, lock-only session id query for diagnostics (0 when detached).
+uint64_t ch_remote_session_id(void);
 bool ch_remote_begin_operation(void);
 void ch_remote_end_operation(void);
 void ch_remote_begin_drain(void);
 void ch_remote_wait_drain(void);
+bool ch_remote_wait_drain_bounded(double timeoutSeconds);
+bool ch_remote_wait_drain_timeout(double timeoutSeconds);
+int ch_remote_active_operation_count(void);
+bool ch_remote_quiesce_timeout(bool on, double timeoutSeconds);
+bool ch_remote_detach_session_timeout(double timeoutSeconds);
+// Returns true once no raw RPC is holding gRemoteCallLock (or after timeout).
+// Does not clear/rebind the session; used before destroying an already-detached
+// RemoteCall so a live RPC is never freed underneath.
+bool ch_remote_rpc_idle_timeout(double timeoutSeconds);
+bool ch_remote_proc_idle_timeout(RemoteCall * _Nullable proc, double timeoutSeconds);
+// Explicitly reopen the operation-drain gate after a successful session bind.
+// No-op unless a non-quiesced session is currently bound.
+void ch_remote_end_drain(void);
 void ch_remote_quiesce(bool on);
 void ch_remote_clear_quiesced(void);
 bool ch_remote_is_quiesced(void);
@@ -96,6 +137,10 @@ uint64_t r_sel(const char *name);
 uint64_t r_class(const char *name);
 uint64_t r_msg(uint64_t obj, uint64_t sel,
                uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+// Same as r_msg but with an explicit per-call timeout in milliseconds.
+// RemoteCall enforces a 10s floor internally; pass 0 to use R_TIMEOUT.
+uint64_t r_msg_timeout(int timeoutMs, uint64_t obj, uint64_t sel,
+                       uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t r_msg2(uint64_t obj, const char *selName,
                 uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t r_msg_main(uint64_t obj, uint64_t sel,

@@ -1,16 +1,39 @@
 #!/bin/bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
 rm -rf build/
 mkdir -p build
 
+VERSION=$(awk '/MARKETING_VERSION = / { sub(/^.*MARKETING_VERSION = /, ""); sub(/;.*$/, ""); print; exit }' lara.xcodeproj/project.pbxproj)
+BUILD_NUMBER=$(awk '/CURRENT_PROJECT_VERSION = / { sub(/^.*CURRENT_PROJECT_VERSION = /, ""); sub(/;.*$/, ""); print; exit }' lara.xcodeproj/project.pbxproj)
+if [ -z "${VERSION}" ] || [ -z "${BUILD_NUMBER}" ]; then
+  echo "Failed to read MARKETING_VERSION/CURRENT_PROJECT_VERSION from lara.xcodeproj/project.pbxproj" >&2
+  exit 1
+fi
+
+# Keep Debug as the shipping default: #if DEBUG gates UI/compatibility behavior
+# and Release optimization has not been validated for the kernel/decrypt paths.
+CONFIGURATION="${CONFIGURATION:-Debug}"
+case "$CONFIGURATION" in
+  Debug|Release) ;;
+  *)
+    echo "Unsupported CONFIGURATION: ${CONFIGURATION} (expected Debug or Release)" >&2
+    exit 1
+    ;;
+esac
+
 echo "Build Started!"
+echo "Version: ${VERSION} (${BUILD_NUMBER})"
+echo "Configuration: ${CONFIGURATION}"
 echo
 
 xcodebuild \
   -project lara.xcodeproj \
   -scheme lara \
-  -configuration Debug \
+  -configuration "$CONFIGURATION" \
   -sdk iphoneos \
   -arch arm64e \
   CODE_SIGNING_ALLOWED=NO \
@@ -38,8 +61,12 @@ else
     "$PWD/build/Payload/lara.app/lara"
 fi
 (cd "$PWD/build" && /usr/bin/zip -qry lara.ipa Payload)
+(cd "$PWD/build" && /usr/bin/shasum -a 256 lara.ipa > lara.ipa.sha256)
+(cd "$PWD/build" && /usr/bin/shasum -a 256 -c lara.ipa.sha256)
+printf '%s (%s)\n' "${VERSION}" "${BUILD_NUMBER}" > "$PWD/build/version.txt"
 
 echo
 echo "build successful!"
 echo "ipa at: build/lara.ipa"
+cat "$PWD/build/lara.ipa.sha256"
 exit 0

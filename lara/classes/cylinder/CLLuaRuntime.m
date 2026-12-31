@@ -15,6 +15,7 @@
 
 #import <Foundation/Foundation.h>
 #import <limits.h>
+#include <stdint.h>
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
@@ -70,6 +71,26 @@ static CLLuaEngine *cl_engine_from_lua(lua_State *L)
     void *ptr = lua_touserdata(L, -1);
     lua_pop(L, 1);
     return (__bridge CLLuaEngine *)ptr;
+}
+
+int cl_handle_is_live(void *luaState, const void *handle)
+{
+    lua_State *L = (lua_State *)luaState;
+    const CLHandle *h = (const CLHandle *)handle;
+    if (!L || !h) return 0;
+    CLLuaEngine *engine = cl_engine_from_lua(L);
+    if (!engine || !engine->_context) return 0;
+    CLPageContext *ctx = engine->_context;
+    if (h == &ctx->_page.viewHandle || h == &ctx->_page.layerHandle) return 1;
+    if (!ctx->_entries || ctx->_count == 0) return 0;
+    uintptr_t base = (uintptr_t)ctx->_entries;
+    uintptr_t p = (uintptr_t)h;
+    if (p < base) return 0;
+    uintptr_t offset = p - base;
+    if (offset >= (uintptr_t)ctx->_count * sizeof(CLEntry)) return 0;
+    if (offset % sizeof(CLEntry) != 0) return 0;
+    CLEntry *entry = &ctx->_entries[offset / sizeof(CLEntry)];
+    return (h == &entry->viewHandle || h == &entry->layerHandle) ? 1 : 0;
 }
 
 static void cl_record_error_lua(CLLuaEngine *engine, NSString *message)
@@ -198,7 +219,7 @@ static int cl_page_subviewsaux(lua_State *L)
 {
     CLHandle *handle = (CLHandle *)lua_touserdata(L, 1);
     const lua_Integer i = luaL_checkinteger(L, 2);
-    if (!handle || !handle->entry) return 0;
+    if (!cl_handle_is_live(L, handle) || !handle || !handle->entry) return 0;
 
     NSUInteger count = 0;
     CLEntry *icons = [handle->entry->context iconEntriesWithCount:&count];
@@ -215,7 +236,7 @@ static BOOL cl_is_page_handle(lua_State *L, int index)
 {
     if (lua_type(L, index) != LUA_TLIGHTUSERDATA) return NO;
     CLHandle *handle = (CLHandle *)lua_touserdata(L, index);
-    if (!handle || !handle->entry) return NO;
+    if (!cl_handle_is_live(L, handle) || !handle || !handle->entry) return NO;
     CLEntry *entry = handle->entry;
     return handle->kind == CLHandleKindView && entry == &entry->context->_page;
 }

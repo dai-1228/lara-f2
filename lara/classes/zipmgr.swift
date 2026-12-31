@@ -140,17 +140,19 @@ public class ZipArchive {
     public subscript(path: String) -> ZipEntry? { entryMap[path] }
 
     public func extract(_ entry: ZipEntry) throws -> Data {
-        let end = entry.dataOffset + entry.compressedSize
-        guard entry.dataOffset < UInt64(data.count),
-              end <= data.count else {
+        let count = data.count
+        guard entry.dataOffset <= UInt64(count),
+              entry.compressedSize <= UInt64(count) - entry.dataOffset else {
             error = "(zip) entry data out of bounds"
             mgr.logmsg("\(error)")
             throw ZipError.corruptArchive("\(error)")
         }
+        let start = Int(entry.dataOffset)
+        let end = start + Int(entry.compressedSize)
 
         switch entry.compressionMethod {
         case 0:
-            let raw = data.subdata(in: Int(entry.dataOffset)..<Int(end))
+            let raw = data.subdata(in: start..<end)
             guard raw.zipCRC32 == entry.crc32 else {
                 error = "(zip) crc mismatch"
                 mgr.logmsg("\(error)")
@@ -158,7 +160,12 @@ public class ZipArchive {
             }
             return raw
         case 8:
-            let raw = data.subdata(in: Int(entry.dataOffset)..<Int(end))
+            guard entry.uncompressedSize <= UInt64(Self.maxEntryBytes) else {
+                error = "(zip) entry exceeds decompression limit"
+                mgr.logmsg("\(error)")
+                throw ZipError.corruptArchive("\(error)")
+            }
+            let raw = data.subdata(in: start..<end)
             let decompressed = try decompressDeflate(raw, decompressedSize: Int(entry.uncompressedSize))
             guard decompressed.zipCRC32 == entry.crc32 else {
                 error = "(zip) crc mismatch"
@@ -185,53 +192,77 @@ public class ZipArchive {
         let cdSize: UInt64
         let totalEntries: UInt64
 
-        let cdOffset32: UInt32 = data.scan(at: eocdOffset + 16)
-        let cdSize32: UInt32 = data.scan(at: eocdOffset + 12)
-        let totalEntries16: UInt16 = data.scan(at: eocdOffset + 10)
+        let cdOffset32: UInt32 = try zipReadLE(data, at: eocdOffset + 16)
+        let cdSize32: UInt32 = try zipReadLE(data, at: eocdOffset + 12)
+        let totalEntries16: UInt16 = try zipReadLE(data, at: eocdOffset + 10)
 
         if cdOffset32 == UInt32.max || cdSize32 == UInt32.max || totalEntries16 == UInt16.max {
-            let (z64off, z64rec) = try locateZIP64EOCD(eocdOffset: eocdOffset)
-            cdOffset = z64rec.isEmpty ? UInt64(cdOffset32) : z64rec.scan(at: 48) as UInt64
-            cdSize = z64rec.isEmpty ? UInt64(cdSize32) : z64rec.scan(at: 40) as UInt64
-            totalEntries = z64rec.isEmpty ? UInt64(totalEntries16) : z64rec.scan(at: 32) as UInt64
+            let (_, z64rec) = try locateZIP64EOCD(eocdOffset: eocdOffset)
+            if z64rec.isEmpty {
+                cdOffset = UInt64(cdOffset32)
+                cdSize = UInt64(cdSize32)
+                totalEntries = UInt64(totalEntries16)
+            } else {
+                guard z64rec.count >= 56 else {
+                    error = "(zip) zip64 eocd truncated"
+                    mgr.logmsg("\(error)")
+                    throw ZipError.corruptArchive("\(error)")
+                }
+                cdOffset = try zipReadLE(z64rec, at: 48)
+                cdSize = try zipReadLE(z64rec, at: 40)
+                totalEntries = try zipReadLE(z64rec, at: 32)
+            }
         } else {
             cdOffset = UInt64(cdOffset32)
             cdSize = UInt64(cdSize32)
             totalEntries = UInt64(totalEntries16)
         }
 
-        guard cdOffset + cdSize <= UInt64(data.count) else {
+        let count = data.count
+        guard cdOffset <= UInt64(count),
+              cdSize <= UInt64(count) - cdOffset,
+              totalEntries <= UInt64(Self.maxEntries) else {
             error = "(zip) cd out of bounds"
             mgr.logmsg("\(error)")
             throw ZipError.corruptArchive("\(error)")
         }
+        let cdEnd = Int(cdOffset) + Int(cdSize)
 
         var pos = Int(cdOffset)
         for _ in 0..<totalEntries {
-            guard pos + 46 <= data.count else {
+            guard pos >= 0, pos <= cdEnd, 46 <= cdEnd - pos else {
                 error = "(zip) cd entry truncated"
                 mgr.logmsg("\(error)")
                 throw ZipError.corruptArchive("\(error)")
             }
-            let sig: UInt32 = data.scan(at: pos)
+            let sig: UInt32 = try zipReadLE(data, at: pos)
             guard sig == cdSignature else {
                 error = "(zip) bad cd sig"
                 mgr.logmsg("\(error)")
                 throw ZipError.corruptArchive("\(error)")
             }
 
-            let compMethod: UInt16 = data.scan(at: pos + 10)
-            let crc: UInt32 = data.scan(at: pos + 16)
-            let csize32: UInt32 = data.scan(at: pos + 20)
-            let usize32: UInt32 = data.scan(at: pos + 24)
-            let nameLen: UInt16 = data.scan(at: pos + 28)
-            let extraLen: UInt16 = data.scan(at: pos + 30)
-            let commentLen: UInt16 = data.scan(at: pos + 32)
-            let lfhOffset32: UInt32 = data.scan(at: pos + 42)
+            let flags: UInt16 = try zipReadLE(data, at: pos + 8)
+            let compMethod: UInt16 = try zipReadLE(data, at: pos + 10)
+            let crc: UInt32 = try zipReadLE(data, at: pos + 16)
+            let csize32: UInt32 = try zipReadLE(data, at: pos + 20)
+            let usize32: UInt32 = try zipReadLE(data, at: pos + 24)
+            let nameLen: UInt16 = try zipReadLE(data, at: pos + 28)
+            let extraLen: UInt16 = try zipReadLE(data, at: pos + 30)
+            let commentLen: UInt16 = try zipReadLE(data, at: pos + 32)
+            let externalAttrs: UInt32 = try zipReadLE(data, at: pos + 38)
+            let lfhOffset32: UInt32 = try zipReadLE(data, at: pos + 42)
 
-            let nameData = data.subdata(in: pos + 46..<pos + 46 + Int(nameLen))
-            let extraData = data.subdata(in: pos + 46 + Int(nameLen)..<pos + 46 + Int(nameLen) + Int(extraLen))
-            let flags: UInt16 = data.scan(at: pos + 8)
+            let entrySize = 46 + Int(nameLen) + Int(extraLen) + Int(commentLen)
+            guard entrySize <= cdEnd - pos else {
+                error = "(zip) cd entry truncated"
+                mgr.logmsg("\(error)")
+                throw ZipError.corruptArchive("\(error)")
+            }
+            let nameStart = pos + 46
+            let extraStart = nameStart + Int(nameLen)
+            let nameData = data.subdata(in: nameStart..<extraStart)
+            let extraData = data.subdata(in: extraStart..<(extraStart + Int(extraLen)))
 
             let usesUTF8 = (flags & (1 << 11)) != 0
             let path: String = usesUTF8 ? (String(data: nameData, encoding: .utf8) ?? String(cp437: nameData)) : String(cp437: nameData)
@@ -241,7 +272,7 @@ public class ZipArchive {
             let lfhOff: UInt64
 
             if csize32 == UInt32.max || usize32 == UInt32.max || lfhOffset32 == UInt32.max {
-                let fields = parseZIP64Extra(extraData)
+                let fields = try parseZIP64Extra(extraData)
                 csize = fields.compressedSize ?? UInt64(csize32)
                 usize = fields.uncompressedSize ?? UInt64(usize32)
                 lfhOff = fields.relativeOffset ?? UInt64(lfhOffset32)
@@ -251,7 +282,7 @@ public class ZipArchive {
                 lfhOff = UInt64(lfhOffset32)
             }
 
-            let isDir = path.hasSuffix("/") || ((data.scan(at: pos + 38) as UInt32 >> 4) & 1) != 0
+            let isDir = path.hasSuffix("/") || ((externalAttrs >> 4) & 1) != 0
             let dataOff = try computeDataOffset(lfhOffset: lfhOff)
 
             entries.append(ZipEntry(
@@ -264,53 +295,75 @@ public class ZipArchive {
                 isDirectory: isDir
             ))
 
-            pos += 46 + Int(nameLen) + Int(extraLen) + Int(commentLen)
+            pos += entrySize
         }
     }
 
     private func computeDataOffset(lfhOffset: UInt64) throws -> UInt64 {
+        let count = data.count
+        guard lfhOffset <= UInt64(count) else {
+            error = "(zip) lfh out of bounds"
+            mgr.logmsg("\(error)")
+            throw ZipError.corruptArchive("\(error)")
+        }
         let off = Int(lfhOffset)
-        guard off + 30 <= data.count else {
+        guard count >= 30, off <= count - 30 else {
             error = "(zip) lfh truncated"
             mgr.logmsg("\(error)")
             throw ZipError.corruptArchive("\(error)")
         }
-        let sig: UInt32 = data.scan(at: off)
+        let sig: UInt32 = try zipReadLE(data, at: off)
         guard sig == lfhSignature else {
             error = "(zip) bad lfh sig"
             mgr.logmsg("\(error)")
             throw ZipError.corruptArchive("\(error)")
         }
-        let nameLen: UInt16 = data.scan(at: off + 26)
-        let extraLen: UInt16 = data.scan(at: off + 28)
-        return lfhOffset + 30 + UInt64(nameLen) + UInt64(extraLen)
+        let nameLen: UInt16 = try zipReadLE(data, at: off + 26)
+        let extraLen: UInt16 = try zipReadLE(data, at: off + 28)
+        let dataOff = off + 30 + Int(nameLen) + Int(extraLen)
+        guard dataOff <= count else {
+            error = "(zip) lfh name/extra out of bounds"
+            mgr.logmsg("\(error)")
+            throw ZipError.corruptArchive("\(error)")
+        }
+        return UInt64(dataOff)
     }
 
     private func decompressDeflate(_ compressed: Data, decompressedSize: Int) throws -> Data {
-        var result = Data(count: decompressedSize)
+        guard decompressedSize >= 0, decompressedSize <= Self.maxEntryBytes,
+              compressed.count <= Int(UInt32.max) else {
+            error = "(zip) invalid deflate sizes"
+            mgr.logmsg("\(error)")
+            throw ZipError.corruptArchive("\(error)")
+        }
+        if compressed.isEmpty && decompressedSize == 0 { return Data() }
+        let outputCapacity = decompressedSize + 1
+        var result = Data(count: outputCapacity)
         var actualSize: Int = 0
+        var status: Int32 = Z_BUF_ERROR
 
-        let status: Int32 = result.withUnsafeMutableBytes { destBuf in
+        result.withUnsafeMutableBytes { destBuf in
             compressed.withUnsafeBytes { srcBuf in
                 guard let dest = destBuf.baseAddress,
-                      let src  = srcBuf.baseAddress else { return Z_BUF_ERROR }
-
+                      let src = srcBuf.baseAddress else {
+                    status = Z_BUF_ERROR
+                    return
+                }
                 var stream = z_stream()
-                stream.next_in   = UnsafeMutablePointer<Bytef>(mutating: src.assumingMemoryBound(to: Bytef.self))
-                stream.avail_in  = uInt(compressed.count)
-                stream.next_out  = dest.assumingMemoryBound(to: Bytef.self)
-                stream.avail_out = uInt(decompressedSize)
-
+                stream.next_in = UnsafeMutablePointer<Bytef>(mutating: src.assumingMemoryBound(to: Bytef.self))
+                stream.avail_in = uInt(compressed.count)
+                stream.next_out = dest.assumingMemoryBound(to: Bytef.self)
+                stream.avail_out = uInt(outputCapacity)
                 var ret = inflateInit2_(&stream, -15, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
-                guard ret == Z_OK else { return ret }
+                guard ret == Z_OK else { status = ret; return }
                 ret = inflate(&stream, Z_FINISH)
-                actualSize = decompressedSize - Int(stream.avail_out)
+                actualSize = Int(stream.total_out)
                 inflateEnd(&stream)
-                return ret
+                status = ret
             }
         }
 
-        guard status == Z_STREAM_END else {
+        guard status == Z_STREAM_END, actualSize == decompressedSize else {
             error = "(zip) raw deflate failed with zlib status \(status)"
             mgr.logmsg("\(error)")
             throw ZipError.corruptArchive("\(error)")
@@ -319,13 +372,25 @@ public class ZipArchive {
     }
 
     private func locateEOCD() throws -> (offset: Int, commentLen: Int) {
-        let searchStart = max(0, data.count - 65557)
-        for i in (searchStart..<data.count - 3).reversed() {
-            let sig: UInt32 = data.scan(at: i)
+        let count = data.count
+        guard count >= 22 else {
+            error = "(zip) no eocd"
+            mgr.logmsg("\(error)")
+            throw ZipError.corruptArchive("\(error)")
+        }
+        let searchStart = max(0, count - 65557)
+        let last = count - 22
+        var i = last
+        while i >= searchStart {
+            let sig: UInt32 = try zipReadLE(data, at: i)
             if sig == eocdSignature {
-                let commentLen: UInt16 = data.scan(at: i + 20)
-                return (i, Int(commentLen))
+                let commentLen: UInt16 = try zipReadLE(data, at: i + 20)
+                if i + 22 + Int(commentLen) <= count {
+                    return (i, Int(commentLen))
+                }
             }
+            if i == 0 { break }
+            i -= 1
         }
         error = "(zip) no eocd"
         mgr.logmsg("\(error)")
@@ -333,20 +398,23 @@ public class ZipArchive {
     }
 
     private func locateZIP64EOCD(eocdOffset: Int) throws -> (offset: Int, recordData: Data) {
+        let count = data.count
         let locatorOff = eocdOffset - 20
-        guard locatorOff >= 0 else { return (0, Data()) }
-        let sig: UInt32 = data.scan(at: locatorOff)
+        guard locatorOff >= 0, locatorOff <= count - 20 else { return (0, Data()) }
+        let sig: UInt32 = try zipReadLE(data, at: locatorOff)
         guard sig == zip64EOCDLocatorSignature else { return (0, Data()) }
-        let z64Off: UInt64 = data.scan(at: locatorOff + 8)
+        let z64Off: UInt64 = try zipReadLE(data, at: locatorOff + 8)
 
-        guard z64Off < UInt64(data.count) - 56 else { return (0, Data()) }
-        let recSig: UInt32 = data.scan(at: Int(z64Off))
+        guard count >= 56, z64Off <= UInt64(count - 56) else { return (0, Data()) }
+        let z64 = Int(z64Off)
+        let recSig: UInt32 = try zipReadLE(data, at: z64)
         guard recSig == zip64EOCDRecordSignature else { return (0, Data()) }
-        let recSize: UInt64 = data.scan(at: Int(z64Off) + 4)
+        let recSize: UInt64 = try zipReadLE(data, at: z64 + 4)
+        guard recSize <= UInt64(count - z64 - 12) else { return (0, Data()) }
         let totalSize = Int(recSize) + 12
-        guard Int(z64Off) + totalSize <= data.count else { return (0, Data()) }
-        let recData = data.subdata(in: Int(z64Off)..<Int(z64Off) + totalSize)
-        return (Int(z64Off), recData)
+        guard totalSize >= 56 else { return (0, Data()) }
+        let recData = data.subdata(in: z64..<(z64 + totalSize))
+        return (z64, recData)
     }
 
     private struct ZIP64Fields {
@@ -355,26 +423,29 @@ public class ZipArchive {
         var relativeOffset: UInt64?
     }
 
-    private func parseZIP64Extra(_ extra: Data) -> ZIP64Fields {
+    private func parseZIP64Extra(_ extra: Data) throws -> ZIP64Fields {
         var offset = 0
         while offset + 4 <= extra.count {
-            let id: UInt16 = extra.scan(at: offset)
-            let size: UInt16 = extra.scan(at: offset + 2)
+            let id: UInt16 = try zipReadLE(extra, at: offset)
+            let size: UInt16 = try zipReadLE(extra, at: offset + 2)
             let fieldEnd = offset + 4 + Int(size)
             guard fieldEnd <= extra.count else { break }
             if id == 0x0001 {
                 var fields = ZIP64Fields()
                 var readOff = offset + 4
                 if readOff + 8 <= fieldEnd {
-                    fields.uncompressedSize = extra.scan(at: readOff)
+                    let value: UInt64 = try zipReadLE(extra, at: readOff)
+                    fields.uncompressedSize = value
                     readOff += 8
                 }
                 if readOff + 8 <= fieldEnd {
-                    fields.compressedSize = extra.scan(at: readOff)
+                    let value: UInt64 = try zipReadLE(extra, at: readOff)
+                    fields.compressedSize = value
                     readOff += 8
                 }
                 if readOff + 8 <= fieldEnd {
-                    fields.relativeOffset = extra.scan(at: readOff)
+                    let value: UInt64 = try zipReadLE(extra, at: readOff)
+                    fields.relativeOffset = value
                     readOff += 8
                 }
                 return fields
@@ -384,8 +455,19 @@ public class ZipArchive {
         return ZIP64Fields()
     }
 
+    private static let maxEntryBytes = 256 * 1024 * 1024
+    private static let maxEntries = 100_000
     private static let lfhSize = 30
 }
+
+private func zipReadLE<T>(_ data: Data, at offset: Int) throws -> T {
+    let size = MemoryLayout<T>.size
+    guard offset >= 0, offset <= data.count, size <= data.count - offset else {
+        throw ZipError.corruptArchive("(zip) truncated field")
+    }
+    return data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) }
+}
+
 
 private func writeLE16(_ value: UInt16, to data: inout Data) {
     withUnsafeBytes(of: value) { data.append(contentsOf: $0) }
@@ -513,6 +595,13 @@ public func createZipArchive(fromDirectory sourceURL: URL, to destinationURL: UR
            fileURL.standardizedFileURL.path == destinationPath { continue }
         let relPath = String(fullPath.dropFirst(prefix.count))
         if relPath.isEmpty { continue }
+        if relPath.contains("\\") || relPath.unicodeScalars.contains(where: {
+            $0.value < 0x20 || $0.value == 0x7f
+        }) {
+            let msg = "(zip) unsafe entry name: \(relPath)"
+            mgr.logmsg(msg)
+            throw ZipError.corruptArchive(msg)
+        }
         var st = stat()
         guard lstat(fullPath, &st) == 0 else {
             let msg = "(zip) lstat failed for \(relPath): \(String(cString: strerror(errno)))"
@@ -593,6 +682,29 @@ public func createZipArchive(fromDirectory sourceURL: URL, to destinationURL: UR
                     target = try fm.destinationOfSymbolicLink(atPath: item.fullPath)
                 } catch {
                     let msg = "(zip) cannot read symlink \(item.path): \(error.localizedDescription)"
+                    mgr.logmsg(msg)
+                    throw ZipError.corruptArchive(msg)
+                }
+                if target.contains("\\") || target.unicodeScalars.contains(where: {
+                    $0.value < 0x20 || $0.value == 0x7f
+                }) || target.hasPrefix("/") {
+                    let msg = "(zip) unsafe symlink target for \(item.path): \(target)"
+                    mgr.logmsg(msg)
+                    throw ZipError.corruptArchive(msg)
+                }
+                let symlinkDir = URL(fileURLWithPath: item.fullPath).deletingLastPathComponent().path
+                let resolvedTarget = URL(fileURLWithPath: symlinkDir)
+                    .appendingPathComponent(target).standardizedFileURL.path
+                var targetInside = false
+                for prefix in sourcePrefixes {
+                    let root = String(prefix.dropLast())
+                    if resolvedTarget == root || resolvedTarget.hasPrefix(prefix) {
+                        targetInside = true
+                        break
+                    }
+                }
+                if !targetInside {
+                    let msg = "(zip) symlink target escapes source for \(item.path): \(target)"
                     mgr.logmsg(msg)
                     throw ZipError.corruptArchive(msg)
                 }

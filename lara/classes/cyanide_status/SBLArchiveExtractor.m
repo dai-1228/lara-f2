@@ -538,7 +538,8 @@ static BOOL sbl_extract_zip(NSData *zip, NSString *destination, NSProgress *prog
         // (0xfffffff0 + 30 == 14), passing the check before an out-of-bounds
         // read. len >= 22 here, so len - 30 needs its own guard.
         NSUInteger lo = localOff;
-        if (lo >= (NSUInteger)cdOffset || lo > len - 30 || sbl_le32(b + lo) != 0x04034b50) {
+        if (lo >= (NSUInteger)cdOffset || len < 30 || lo > len - 30 ||
+            sbl_le32(b + lo) != 0x04034b50) {
             sbl_set_error(error, 23, @"ZIP local file header is malformed.");
             return NO;
         }
@@ -924,7 +925,7 @@ BOOL SBLExtractArchiveToDirectoryWithProgress(NSURL *url, NSString *destination,
         sbl_set_error(error, 54, @"Only local archive files can be imported.");
         return NO;
     }
-    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         sbl_set_error(error, 51, @"The selected item is not a readable archive file.");
         return NO;

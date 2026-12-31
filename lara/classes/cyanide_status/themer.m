@@ -72,7 +72,7 @@ void themer_note_session(int pid, uint64_t taskAddr)
 
 static bool themer_sync_current_session(void)
 {
-    RemoteCall *proc = ch_remote_get_session();
+    RemoteCall *proc = ch_remote_copy_session();
     if (!proc || proc.isBroken) return false;
     NSString *name = proc.processName;
     if (!name || [name isEqualToString:@"SpringBoard"]) {

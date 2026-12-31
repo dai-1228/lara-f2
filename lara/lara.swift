@@ -245,8 +245,7 @@ struct lara: App {
                                                     print("[lifetest] powercuff off=\(off ? 1 : 0)")
                                                     fflush(stdout)
                                                     DispatchQueue.main.async {
-                                                        mgr.teardownForLifecycle(reason: "lifetest-powercuff-done", reinitAfter: false, waitSeconds: 10)
-                                                        exit(0)
+                                                        mgr.teardownForLifecycle(reason: "lifetest-powercuff-done", completion: { exit(0) }, reinitAfter: false, waitSeconds: 10)
                                                     }
                                                 }
                                                 return
@@ -266,8 +265,7 @@ struct lara: App {
                                                             DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) {
                                                                 print("[lifetest] bg resume rcready=\(mgr.rcready) sbProc=\(mgr.sbProc != nil)")
                                                                 fflush(stdout)
-                                                                mgr.teardownForLifecycle(reason: "lifetest-bgstat-done", reinitAfter: false, waitSeconds: 10)
-                                                                exit(0)
+                                                                mgr.teardownForLifecycle(reason: "lifetest-bgstat-done", completion: { exit(0) }, reinitAfter: false, waitSeconds: 10)
                                                             }
                                                         }
                                                     }
@@ -285,8 +283,7 @@ struct lara: App {
                                                     print("[lifetest] gravity stop=\(stop ? 1 : 0)")
                                                     fflush(stdout)
                                                     DispatchQueue.main.async {
-                                                        mgr.teardownForLifecycle(reason: "lifetest-gravity-done", reinitAfter: false, waitSeconds: 10)
-                                                        exit(0)
+                                                        mgr.teardownForLifecycle(reason: "lifetest-gravity-done", completion: { exit(0) }, reinitAfter: false, waitSeconds: 10)
                                                     }
                                                 }
                                                 return
@@ -305,8 +302,7 @@ struct lara: App {
                                                     print("[lifetest] nsbar stop=\(c ? 1 : 0)")
                                                     fflush(stdout)
                                                     DispatchQueue.main.async {
-                                                        mgr.teardownForLifecycle(reason: "lifetest-nsbar-done", reinitAfter: false, waitSeconds: 10)
-                                                        exit(0)
+                                                        mgr.teardownForLifecycle(reason: "lifetest-nsbar-done", completion: { exit(0) }, reinitAfter: false, waitSeconds: 10)
                                                     }
                                                 }
                                                 return
@@ -321,8 +317,7 @@ struct lara: App {
                                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                                                     print("[lifetest] teardown+exit")
                                                     fflush(stdout)
-                                                    mgr.teardownForLifecycle(reason: "lifetest-done", reinitAfter: false)
-                                                    exit(0)
+                                                    mgr.teardownForLifecycle(reason: "lifetest-done", completion: { exit(0) }, reinitAfter: false)
                                                 }
                                             }
                                         }
@@ -341,7 +336,7 @@ struct lara: App {
                                         let sr1 = sbx_escape(ds_get_our_proc())
                                         print("[doubleinit] first vfs=\(vr1) ready=\(vfs_isready()) sbx=\(sr1)")
                                         fflush(stdout)
-                                        ds_fini()
+                                        _ = ds_fini()
                                         usleep(500_000)
                                         let r2 = ds_run()
                                         let vr2 = vfs_init()
@@ -349,8 +344,7 @@ struct lara: App {
                                         print("[doubleinit] second ds_run=\(r2) vfs=\(vr2) ready=\(vfs_isready()) sbx=\(sr2)")
                                         fflush(stdout)
                                         DispatchQueue.main.async {
-                                            mgr.teardownForLifecycle(reason: "doubleinit-done", reinitAfter: false, waitSeconds: 10)
-                                            exit((r2 == 0 && vr2 == 0 && sr2 == 0) ? 0 : 2)
+                                            mgr.teardownForLifecycle(reason: "doubleinit-done", completion: { exit((r2 == 0 && vr2 == 0 && sr2 == 0) ? 0 : 2) }, reinitAfter: false, waitSeconds: 10)
                                         }
                                     }
                                     return
@@ -386,8 +380,7 @@ struct lara: App {
                                         DispatchQueue.main.async {
                                             print("[sysinit] teardown+exit")
                                             fflush(stdout)
-                                            mgr.teardownForLifecycle(reason: "sysinit-done", reinitAfter: false)
-                                            exit((vr == 0 && sr == 0) ? 0 : 2)
+                                            mgr.teardownForLifecycle(reason: "sysinit-done", completion: { exit((vr == 0 && sr == 0) ? 0 : 2) }, reinitAfter: false)
                                         }
                                     }
                                     return

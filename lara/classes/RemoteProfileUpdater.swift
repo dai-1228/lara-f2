@@ -24,11 +24,11 @@ public func lara_swift_ed25519_verify(_ pub: UnsafePointer<UInt8>,
                                       _ msgLen: Int,
                                       _ sig: UnsafePointer<UInt8>,
                                       _ sigLen: Int) -> Bool {
-    guard sigLen == 64 else { return false }
+    guard sigLen == 64, msgLen >= 0, msgLen <= Int(UInt32.max) else { return false }
     let keyData = Data(bytes: pub, count: 32)
     guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData) else { return false }
     let signature = Data(bytes: sig, count: sigLen)
-    let message = Data(bytes: msg, count: msgLen)
+    let message = msgLen == 0 ? Data() : Data(bytes: msg, count: msgLen)
     return key.isValidSignature(signature, for: message)
 }
 

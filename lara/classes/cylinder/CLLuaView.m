@@ -19,7 +19,8 @@
 static inline CLHandle *cl_check_handle(lua_State *L, int index)
 {
     CLHandle *handle = (CLHandle *)lua_touserdata(L, index);
-    if (!handle || !handle->entry) luaL_error(L, "first argument must be a view");
+    if (!handle || !cl_handle_is_live(L, handle) || !handle->entry)
+        luaL_error(L, "first argument must be a view");
     return handle;
 }
 

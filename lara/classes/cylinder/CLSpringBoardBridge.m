@@ -86,7 +86,8 @@ int cl_sb_probe_hooks_json(char *out, int cap)
 {
     if (!out || cap <= 0) return -1;
     out[0] = '\0';
-    if (!ch_remote_get_session()) return -1;
+    RemoteCall *session = ch_remote_copy_session();
+    if (!session) return -1;
 
     NSMutableArray *rows = [NSMutableArray array];
     size_t n = sizeof(kCLHookTargets) / sizeof(kCLHookTargets[0]);
@@ -122,7 +123,8 @@ int cl_sb_probe_hooks_json(char *out, int cap)
 
 int cl_sb_visibility_install(char *msg, int cap)
 {
-    if (!ch_remote_get_session()) {
+    RemoteCall *session = ch_remote_copy_session();
+    if (!session) {
         cl_bridge_msg(msg, cap, @"No SpringBoard RemoteCall session.");
         return 0;
     }
@@ -196,7 +198,8 @@ int cl_sb_visibility_installed(void)
 
 int cl_sb_visibility_restore(char *msg, int cap)
 {
-    if (!ch_remote_get_session()) {
+    RemoteCall *session = ch_remote_copy_session();
+    if (!session) {
         cl_bridge_msg(msg, cap, @"No SpringBoard RemoteCall session.");
         return 0;
     }

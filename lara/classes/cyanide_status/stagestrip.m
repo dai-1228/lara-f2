@@ -4,6 +4,7 @@
 
 #import "stagestrip.h"
 #import "CYRemoteCompat.h"
+#import "CYRemoteCompatBridge.h"
 #import "../../kexploit/TaskRop/RemoteCall.h"
 
 #import <Foundation/Foundation.h>
@@ -5767,6 +5768,11 @@ static int stagestrip_poll_picker_command(void)
 
 void stagestrip_start_control_loop(void)
 {
+    RemoteCall *session = ch_remote_copy_session();
+    if (ch_remote_is_quiesced() || !session) {
+        printf("[STAGE] control: refused start (session quiesced/unavailable)\n");
+        return;
+    }
     if (!__sync_bool_compare_and_swap(&gStripControlLoopRunning, 0, 1))
         return;
 

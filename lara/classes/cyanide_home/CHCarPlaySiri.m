@@ -103,7 +103,7 @@ int ch_carplay_apply(void)
         ch_logf("[CARPLAY] Couldn't attach to CarPlay.\n");
         return CHCarPlayFailed;
     }
-    RemoteCall *previous = ch_remote_get_session();
+    RemoteCall *previous = ch_remote_copy_session();
     ch_remote_set_session(car);
     int result = CHCarPlayFailed;
     @try {

@@ -221,7 +221,7 @@ struct RemoteView: View {
                             mgr.logmsg("rc init succeeded!")
                             mgr.eligibilitystate = euenabler_overwrite_eligibility(proc) == 0
                             mgr.logmsg("overwrite_eligibility() returned: \(mgr.eligibilitystate! ? "success" : "failure")")
-                            proc.destroy()
+                            mgr.destroyAdHocRemoteCall(proc)
                         }
                     } label: {
                         HStack {
@@ -257,7 +257,7 @@ struct RemoteView: View {
                                     self.mgr.eu1progress = progress
                                 }
                             }
-                            proc.destroy()
+                            mgr.destroyAdHocRemoteCall(proc)
                             DispatchQueue.main.async {
                                 mgr.eu1running = false
                             }
@@ -275,7 +275,7 @@ struct RemoteView: View {
                                     self.mgr.eu2progress = progress
                                 }
                             }
-                            proc.destroy()
+                            mgr.destroyAdHocRemoteCall(proc)
                             DispatchQueue.main.async {
                                 mgr.eu2running = false
                             }

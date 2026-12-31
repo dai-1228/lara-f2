@@ -300,9 +300,10 @@ static void CLEntryAttach(CLEntry *entry, CLPageContext *context,
         _maximumIconCount = _maximumColumnCount * _maximumRowCount;
         if (_maximumIconCount < 1) _maximumIconCount = 1;
 
+        if (iconCount > (NSUIntegerMax / sizeof(CLEntry))) return nil;
         _count = iconCount;
         _entries = calloc(_count ? _count : 1, sizeof(CLEntry));
-        if (!_entries) abort();
+        if (!_entries) return nil;
 
         CLEntryAttach(&_page, self,
                       CGPointMake(_pageWidth / 2.0, _pageHeight / 2.0),

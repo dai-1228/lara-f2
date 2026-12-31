@@ -13,6 +13,10 @@
 #import <string.h>
 #import <unistd.h>
 #import <stdio.h>
+#import <errno.h>
+#import <time.h>
+#import <math.h>
+#import <CoreFoundation/CoreFoundation.h>
 
 static RemoteCall *gCHRemoteProc = nil;
 static int gCHRemotePid = 0;
@@ -20,14 +24,41 @@ static uint64_t gCHRemoteTask = 0;
 static int gCHRemoteLastPid = 0;
 static uint64_t gCHRemoteLastTask = 0;
 static uint64_t gCHRemoteGeneration = 0;
+static uint64_t gCHRemoteSessionID = 0;
 static pthread_mutex_t gCHRemoteLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gRemoteCallLock = PTHREAD_MUTEX_INITIALIZER;
+// Raw RPC currently holding gRemoteCallLock (atomic; NULL when idle). Lets an
+// explicit destroy wait only for RPCs using the old session, not an unrelated
+// new-session RPC that happens to hold the lock.
+static void *gActiveRpcProc = NULL;
+static bool gCHQuiesced = false;
 static pthread_mutex_t gOpLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gOpCond = PTHREAD_COND_INITIALIZER;
 static int gOpActiveCount = 0;
+static int gOpSessionTokenCount = 0;
+// Per-proc session-operation token counts (protected by gOpLock). Lets
+// ch_remote_proc_idle_timeout wait only for tokens retaining that proc instead
+// of blocking on unrelated new-session operations.
+#define CH_REMOTE_MAX_TOKEN_PROCS 16
+static void *gOpTokenProcs[CH_REMOTE_MAX_TOKEN_PROCS];
+static int gOpTokenProcCounts[CH_REMOTE_MAX_TOKEN_PROCS];
+// If more than CH_REMOTE_MAX_TOKEN_PROCS distinct procs have live tokens,
+// account conservatively so proc_idle never falsely reports a proc idle.
+static int gOpTokenOverflowCount = 0;
 static bool gOpDraining = false;
 static void (*gCHLogCallback)(const char *message) = NULL;
 static int gCHDebugCalls = 0;
 static int gCHDebugBudget = 0;
+
+// Bounded lock/deadline helpers (defined below with the drain gate).
+static bool ch_remote_mutex_trylock_until(pthread_mutex_t *m,
+                                          const struct timespec *deadline);
+static void ch_remote_make_deadline(struct timespec *ts, double timeoutSeconds);
+
+// Maximum time a lifecycle session bind waits for an in-flight direct RPC.
+// If the lock is stuck we still rebind/clear under gCHRemoteLock; active RPCs
+// retain their own strong RemoteCall reference so this is abandon-safe.
+static const double kCHRemoteSessionBindLockTimeout = 0.05;
 
 void ch_remote_set_debug_calls(int on) {
     gCHDebugCalls = on ? 1 : 0;
@@ -66,23 +97,55 @@ void ch_logf(const char *fmt, ...) {
 void ch_remote_set_session(RemoteCall *proc) {
     int pid = proc ? (int)proc.pid : 0;
     uint64_t task = proc ? proc.taskAddr : 0;
-    pthread_mutex_lock(&gCHRemoteLock);
-    // Rebinding the identical session must be idempotent so caches, retained
-    // invocations, keep ring and scratch buffer are not leaked on every action.
-    if (gCHRemoteProc == proc && gCHRemotePid == pid && gCHRemoteTask == task) {
-        pthread_mutex_unlock(&gCHRemoteLock);
-        return;
-    }
     if (!proc) {
+        // Session clear/teardown must never block on gRemoteCallLock: a stuck
+        // RPC can hold it for its full timeout. Active callers already hold a
+        // strong RemoteCall reference (and Swift defers destroy on detach
+        // timeout), so clearing the binding under gCHRemoteLock is safe.
+        RemoteCall *oldProc = nil;
+        pthread_mutex_lock(&gCHRemoteLock);
+        if (gCHRemoteProc == nil && gCHRemotePid == 0 && gCHRemoteTask == 0) {
+            pthread_mutex_unlock(&gCHRemoteLock);
+            return;
+        }
         // Detach the destroyed/lifecycle session but keep the last target
         // identity + generation: if the same SpringBoard process comes back
         // (background/foreground), its retained invocation cache and scratch
         // memory are still valid in that process and can be reused. A new
         // SpringBoard (respring) changes pid/task and gets a new generation.
+        // Move the strong reference out of the lock so a last-reference ARC
+        // release cannot run destroyRemoteCall while holding gCHRemoteLock.
+        oldProc = gCHRemoteProc;
         gCHRemoteProc = nil;
         gCHRemotePid = 0;
         gCHRemoteTask = 0;
+        gCHRemoteSessionID++;
         pthread_mutex_unlock(&gCHRemoteLock);
+        oldProc = nil;
+        return;
+    }
+    // Rebinding the identical session must be idempotent so caches, retained
+    // invocations, keep ring and scratch buffer are not leaked on every action.
+    // Fast path avoids waiting on gRemoteCallLock for an already-bound session.
+    pthread_mutex_lock(&gCHRemoteLock);
+    if (gCHRemoteProc == proc && gCHRemotePid == pid && gCHRemoteTask == task) {
+        pthread_mutex_unlock(&gCHRemoteLock);
+        return;
+    }
+    pthread_mutex_unlock(&gCHRemoteLock);
+
+    // Bounded serialize against a direct RPC holding gRemoteCallLock. If the
+    // lock is stuck we still rebind under gCHRemoteLock instead of wedging
+    // resume/reinit; the stuck RPC keeps its own strong reference to the old
+    // session and the new session is used once the lock is released.
+    struct timespec deadline;
+    ch_remote_make_deadline(&deadline, kCHRemoteSessionBindLockTimeout);
+    bool locked = ch_remote_mutex_trylock_until(&gRemoteCallLock, &deadline);
+    RemoteCall *oldProc = nil;
+    pthread_mutex_lock(&gCHRemoteLock);
+    if (gCHRemoteProc == proc && gCHRemotePid == pid && gCHRemoteTask == task) {
+        pthread_mutex_unlock(&gCHRemoteLock);
+        if (locked) pthread_mutex_unlock(&gRemoteCallLock);
         return;
     }
     bool sameTarget = (pid > 0 && task != 0 &&
@@ -90,10 +153,15 @@ void ch_remote_set_session(RemoteCall *proc) {
     if (!sameTarget) gCHRemoteGeneration++;
     gCHRemoteLastPid = pid;
     gCHRemoteLastTask = task;
+    oldProc = gCHRemoteProc;
     gCHRemoteProc = proc;
     gCHRemotePid = pid;
     gCHRemoteTask = task;
+    gCHRemoteSessionID++;
     pthread_mutex_unlock(&gCHRemoteLock);
+    if (locked) pthread_mutex_unlock(&gRemoteCallLock);
+    // Drop the old strong reference only after both locks are released.
+    oldProc = nil;
 }
 
 RemoteCall *ch_remote_get_session(void) {
@@ -103,13 +171,209 @@ RemoteCall *ch_remote_get_session(void) {
     return p;
 }
 
+// Strong local snapshot for raw RPCs / external callers. Keeps the old
+// RemoteCall alive even if a rebind/detach swaps gCHRemoteProc mid-use.
+RemoteCall *ch_remote_copy_session(void) {
+    RemoteCall *p = nil;
+    pthread_mutex_lock(&gCHRemoteLock);
+    if (gCHRemoteProc) {
+        p = (__bridge_transfer RemoteCall *)CFRetain((__bridge CFTypeRef)gCHRemoteProc);
+    }
+    pthread_mutex_unlock(&gCHRemoteLock);
+    return p;
+}
+
 bool ch_remote_session_is_broken(void) {
-    RemoteCall *p = ch_remote_get_session();
-    return p ? (p.isBroken != NO) : false;
+    RemoteCall *p = ch_remote_copy_session();
+    if (!p) return false;
+    @try {
+        return p.isBroken != NO;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return true;
+    }
+}
+
+typedef struct {
+    void *retainedProc;
+    uint64_t sessionID;
+    int pid;
+    uint64_t taskAddr;
+    uint64_t generation;
+} CHRemoteSessionOpToken;
+
+static void ch_remote_token_proc_add_locked(void *proc) {
+    if (!proc) return;
+    int freeIdx = -1;
+    for (int i = 0; i < CH_REMOTE_MAX_TOKEN_PROCS; i++) {
+        if (gOpTokenProcs[i] == proc) {
+            gOpTokenProcCounts[i]++;
+            return;
+        }
+        if (!gOpTokenProcs[i] && freeIdx < 0) freeIdx = i;
+    }
+    if (freeIdx >= 0) {
+        gOpTokenProcs[freeIdx] = proc;
+        gOpTokenProcCounts[freeIdx] = 1;
+    } else {
+        gOpTokenOverflowCount++;
+    }
+}
+
+static void ch_remote_token_proc_remove_locked(void *proc) {
+    if (!proc) return;
+    for (int i = 0; i < CH_REMOTE_MAX_TOKEN_PROCS; i++) {
+        if (gOpTokenProcs[i] == proc) {
+            if (gOpTokenProcCounts[i] > 0) gOpTokenProcCounts[i]--;
+            if (gOpTokenProcCounts[i] == 0) gOpTokenProcs[i] = NULL;
+            return;
+        }
+    }
+    if (gOpTokenOverflowCount > 0) gOpTokenOverflowCount--;
+}
+
+static int ch_remote_token_proc_count_locked(void *proc) {
+    if (!proc) return 0;
+    for (int i = 0; i < CH_REMOTE_MAX_TOKEN_PROCS; i++) {
+        if (gOpTokenProcs[i] == proc) return gOpTokenProcCounts[i];
+    }
+    return gOpTokenOverflowCount > 0 ? 1 : 0;
+}
+
+static void ch_remote_release_session_token_accounting(void *proc) {
+    pthread_mutex_lock(&gOpLock);
+    if (gOpSessionTokenCount > 0) gOpSessionTokenCount--;
+    if (gOpActiveCount > 0) gOpActiveCount--;
+    ch_remote_token_proc_remove_locked(proc);
+    pthread_cond_broadcast(&gOpCond);
+    pthread_mutex_unlock(&gOpLock);
+}
+
+// Acquire an operation + retained session snapshot. The per-RPC
+// gRemoteCallLock is still taken by each r_call_stable/ch_r_call_addr call, so
+// this operation must not hold it across the whole operation (doing so would
+// self-deadlock). The retained token keeps the RemoteCall alive and the
+// sessionID detects detach/replace while the operation is in flight.
+static void *ch_remote_begin_session_operation_internal(uint64_t *outSessionID,
+                                                        bool allowDraining) {
+    if (outSessionID) *outSessionID = 0;
+    CHRemoteSessionOpToken *token =
+        (CHRemoteSessionOpToken *)calloc(1, sizeof(*token));
+    if (!token) return NULL;
+    // Hold gOpLock across admission, retention and per-proc token accounting
+    // so idle checks can never observe a live proc with zero tokens. Lock
+    // order remains gOpLock -> gCHRemoteLock.
+    pthread_mutex_lock(&gOpLock);
+    bool admitted = !__atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE) &&
+                    (allowDraining || !gOpDraining);
+    if (!admitted) {
+        pthread_mutex_unlock(&gOpLock);
+        free(token);
+        return NULL;
+    }
+    pthread_mutex_lock(&gCHRemoteLock);
+    RemoteCall *p = gCHRemoteProc;
+    bool quiesced = __atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE);
+    if (!p || quiesced) {
+        pthread_mutex_unlock(&gCHRemoteLock);
+        pthread_mutex_unlock(&gOpLock);
+        free(token);
+        return NULL;
+    }
+    uint64_t sid = gCHRemoteSessionID;
+    if (sid == 0) sid = ++gCHRemoteSessionID;
+    token->retainedProc = (__bridge_retained void *)p;
+    token->sessionID = sid;
+    token->pid = gCHRemotePid;
+    token->taskAddr = gCHRemoteTask;
+    token->generation = gCHRemoteGeneration;
+    void *retainedPtr = token->retainedProc;
+    gOpActiveCount++;
+    gOpSessionTokenCount++;
+    ch_remote_token_proc_add_locked(retainedPtr);
+    pthread_cond_broadcast(&gOpCond);
+    pthread_mutex_unlock(&gCHRemoteLock);
+    pthread_mutex_unlock(&gOpLock);
+    if (outSessionID) *outSessionID = sid;
+    return token;
+}
+
+void *ch_remote_begin_session_operation(uint64_t *outSessionID) {
+    return ch_remote_begin_session_operation_internal(outSessionID, false);
+}
+
+void *ch_remote_begin_cleanup_session_operation(uint64_t *outSessionID) {
+    return ch_remote_begin_session_operation_internal(outSessionID, true);
+}
+
+void ch_remote_end_session_operation(void *token) {
+    // A NULL token means begin failed (which already released its admission);
+    // never decrement another live operation's count.
+    if (!token) return;
+    CHRemoteSessionOpToken *t = (CHRemoteSessionOpToken *)token;
+    void *retainedPtr = t->retainedProc;
+    t->retainedProc = NULL;
+    // Release token accounting before dropping the retained RemoteCall: a
+    // last-reference ARC release may run destroyRemoteCall, which must not
+    // race a waiter observing this token as still active.
+    ch_remote_release_session_token_accounting(retainedPtr);
+    free(t);
+    if (retainedPtr) {
+        RemoteCall *p = (__bridge_transfer RemoteCall *)retainedPtr;
+        (void)p;
+    }
+}
+
+RemoteCall *ch_remote_session_from_token(void *token) {
+    if (!token) return nil;
+    CHRemoteSessionOpToken *t = (CHRemoteSessionOpToken *)token;
+    return t->retainedProc ? (__bridge RemoteCall *)t->retainedProc : nil;
+}
+
+void ch_remote_session_operation_target(void *token, int *outPid,
+                                        uint64_t *outGeneration) {
+    if (outPid) *outPid = 0;
+    if (outGeneration) *outGeneration = 0;
+    if (!token) return;
+    CHRemoteSessionOpToken *t = (CHRemoteSessionOpToken *)token;
+    if (outPid) *outPid = t->pid;
+    if (outGeneration) *outGeneration = t->generation;
+}
+
+bool ch_remote_session_operation_is_current(void *token, uint64_t sessionID) {
+    if (!token || sessionID == 0) return false;
+    CHRemoteSessionOpToken *t = (CHRemoteSessionOpToken *)token;
+    pthread_mutex_lock(&gCHRemoteLock);
+    bool ok = (gCHRemoteProc != nil &&
+               t->retainedProc == (__bridge void *)gCHRemoteProc &&
+               t->sessionID == sessionID &&
+               gCHRemoteSessionID == sessionID);
+    pthread_mutex_unlock(&gCHRemoteLock);
+    return ok;
+}
+
+uint64_t ch_remote_session_id(void) {
+    pthread_mutex_lock(&gCHRemoteLock);
+    uint64_t sid = gCHRemoteProc ? gCHRemoteSessionID : 0;
+    pthread_mutex_unlock(&gCHRemoteLock);
+    return sid;
+}
+
+int ch_remote_session_state(void) {
+    RemoteCall *p = ch_remote_copy_session();
+    bool quiesced = __atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE);
+    if (!p) return 0;
+    if (quiesced) return 3;
+    @try {
+        return p.isBroken ? 2 : 1;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return 2;
+    }
 }
 
 int remote_call_current_pid(void) {
-    RemoteCall *p = ch_remote_get_session();
+    RemoteCall *p = ch_remote_copy_session();
     return p ? (int)p.pid : 0;
 }
 
@@ -125,35 +389,107 @@ bool remote_call_uses_vphone_bridge(void) {
 }
 
 bool ch_remote_read(uint64_t src, void *dst, uint64_t size) {
-    RemoteCall *p = ch_remote_get_session();
-    if (!p || !dst || p.isBroken) return false;
-    return [p remoteRead:src to:dst size:size];
+    if (!dst) return false;
+    pthread_mutex_lock(&gRemoteCallLock);
+    bool ok = false;
+    RemoteCall *p = nil;
+    @try {
+        p = ch_remote_copy_session();
+        __atomic_store_n(&gActiveRpcProc, (__bridge void *)p, __ATOMIC_RELEASE);
+        if (p && !__atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE) && !p.isBroken)
+            ok = [p remoteRead:src to:dst size:size];
+    } @catch (NSException *ex) {
+        (void)ex;
+        ok = false;
+    } @finally {
+        __atomic_store_n(&gActiveRpcProc, NULL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&gRemoteCallLock);
+    }
+    p = nil;
+    return ok;
 }
 
 uint64_t ch_remote_read64(uint64_t src) {
-    RemoteCall *p = ch_remote_get_session();
-    if (!p || p.isBroken) return 0;
     uint64_t v = 0;
-    if (![p remoteRead:src to:&v size:sizeof(v)]) return 0;
+    pthread_mutex_lock(&gRemoteCallLock);
+    RemoteCall *p = nil;
+    @try {
+        p = ch_remote_copy_session();
+        __atomic_store_n(&gActiveRpcProc, (__bridge void *)p, __ATOMIC_RELEASE);
+        if (p && !__atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE) && !p.isBroken) {
+            if (![p remoteRead:src to:&v size:sizeof(v)]) v = 0;
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+        v = 0;
+    } @finally {
+        __atomic_store_n(&gActiveRpcProc, NULL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&gRemoteCallLock);
+    }
+    p = nil;
     return v;
 }
 
 bool ch_remote_write(uint64_t dst, const void *src, uint64_t size) {
-    RemoteCall *p = ch_remote_get_session();
-    if (!p || !src || p.isBroken) return false;
-    return [p remote_write:dst from:src size:size];
+    if (!src) return false;
+    pthread_mutex_lock(&gRemoteCallLock);
+    bool ok = false;
+    RemoteCall *p = nil;
+    @try {
+        p = ch_remote_copy_session();
+        __atomic_store_n(&gActiveRpcProc, (__bridge void *)p, __ATOMIC_RELEASE);
+        if (p && !__atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE) && !p.isBroken)
+            ok = [p remote_write:dst from:src size:size];
+    } @catch (NSException *ex) {
+        (void)ex;
+        ok = false;
+    } @finally {
+        __atomic_store_n(&gActiveRpcProc, NULL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&gRemoteCallLock);
+    }
+    p = nil;
+    return ok;
 }
 
 bool ch_remote_write64(uint64_t dst, uint64_t value) {
-    RemoteCall *p = ch_remote_get_session();
-    if (!p || p.isBroken) return false;
-    return [p remote_write64:dst value:value];
+    pthread_mutex_lock(&gRemoteCallLock);
+    bool ok = false;
+    RemoteCall *p = nil;
+    @try {
+        p = ch_remote_copy_session();
+        __atomic_store_n(&gActiveRpcProc, (__bridge void *)p, __ATOMIC_RELEASE);
+        if (p && !__atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE) && !p.isBroken)
+            ok = [p remote_write64:dst value:value];
+    } @catch (NSException *ex) {
+        (void)ex;
+        ok = false;
+    } @finally {
+        __atomic_store_n(&gActiveRpcProc, NULL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&gRemoteCallLock);
+    }
+    p = nil;
+    return ok;
 }
 
 bool ch_remote_writeStr(uint64_t dst, const char *str) {
-    RemoteCall *p = ch_remote_get_session();
-    if (!p || !str || p.isBroken) return false;
-    return [p remote_write:dst string:str];
+    if (!str) return false;
+    pthread_mutex_lock(&gRemoteCallLock);
+    bool ok = false;
+    RemoteCall *p = nil;
+    @try {
+        p = ch_remote_copy_session();
+        __atomic_store_n(&gActiveRpcProc, (__bridge void *)p, __ATOMIC_RELEASE);
+        if (p && !__atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE) && !p.isBroken)
+            ok = [p remote_write:dst string:str];
+    } @catch (NSException *ex) {
+        (void)ex;
+        ok = false;
+    } @finally {
+        __atomic_store_n(&gActiveRpcProc, NULL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&gRemoteCallLock);
+    }
+    p = nil;
+    return ok;
 }
 
 // Blanket delay paid before every remote ObjC interaction. It exists to give
@@ -214,8 +550,6 @@ typedef struct {
 } RemoteObjCCacheEntry;
 
 static pthread_mutex_t gObjCCacheLock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t gRemoteCallLock = PTHREAD_MUTEX_INITIALIZER;
-static bool gCHQuiesced = false;
 static RemoteObjCCacheEntry gSelCache[R_OBJC_CACHE_CAP];
 static RemoteObjCCacheEntry gClassCache[R_OBJC_CACHE_CAP];
 static int gSelCacheNext = 0;
@@ -455,34 +789,42 @@ static uint64_t r_call_stable(int timeout, const char *fnName,
                               uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
 {
     pthread_mutex_lock(&gRemoteCallLock);
-    __atomic_fetch_add(&gRoundTripCount, 1, __ATOMIC_RELAXED);
-    RemoteCall *proc = ch_remote_get_session();
-    if (!proc || !fnName || gCHQuiesced) {
+    uint64_t ret = 0;
+    RemoteCall *proc = nil;
+    @try {
+        __atomic_fetch_add(&gRoundTripCount, 1, __ATOMIC_RELAXED);
+        proc = ch_remote_copy_session();
+        __atomic_store_n(&gActiveRpcProc, (__bridge void *)proc, __ATOMIC_RELEASE);
+        if (!proc || !fnName ||
+            __atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE)) {
+            t_r_last_ok = false;
+        } else if (proc.isBroken) {
+            // Preserve the first failure reason recorded in proc.lastError.
+            t_r_last_ok = false;
+        } else {
+            void *fnPtr = dlsym(RTLD_DEFAULT, fnName);
+            if (!fnPtr) {
+                t_r_last_ok = false;
+            } else {
+                uint64_t args[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+                proc.lastError = nil;
+                ret = (uint64_t)[proc doRemoteCallStableWithTimeout:timeout
+                                                         functionName:(char *)fnName
+                                                      functionPointer:fnPtr
+                                                                 args:args
+                                                             argCount:8];
+                t_r_last_ok = (proc.lastError == nil && !proc.isBroken);
+            }
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
         t_r_last_ok = false;
+        ret = 0;
+    } @finally {
+        __atomic_store_n(&gActiveRpcProc, NULL, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&gRemoteCallLock);
-        return 0;
     }
-    if (proc.isBroken) {
-        // Preserve the first failure reason recorded in proc.lastError.
-        t_r_last_ok = false;
-        pthread_mutex_unlock(&gRemoteCallLock);
-        return 0;
-    }
-    void *fnPtr = dlsym(RTLD_DEFAULT, fnName);
-    if (!fnPtr) {
-        t_r_last_ok = false;
-        pthread_mutex_unlock(&gRemoteCallLock);
-        return 0;
-    }
-    uint64_t args[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
-    proc.lastError = nil;
-    uint64_t ret = (uint64_t)[proc doRemoteCallStableWithTimeout:timeout
-                                                     functionName:(char *)fnName
-                                                  functionPointer:fnPtr
-                                                             args:args
-                                                         argCount:8];
-    t_r_last_ok = (proc.lastError == nil && !proc.isBroken);
-    pthread_mutex_unlock(&gRemoteCallLock);
+    proc = nil;
     return ret;
 }
 
@@ -504,7 +846,9 @@ void ch_remote_end_operation(void)
     pthread_mutex_lock(&gOpLock);
     if (gOpActiveCount > 0) {
         gOpActiveCount--;
-        if (gOpActiveCount == 0) pthread_cond_broadcast(&gOpCond);
+        // Always wake waiters: proc/operation idle checks may be waiting on a
+        // transition even while session tokens for another RPC remain.
+        pthread_cond_broadcast(&gOpCond);
     }
     pthread_mutex_unlock(&gOpLock);
 }
@@ -516,50 +860,286 @@ void ch_remote_begin_drain(void)
     pthread_mutex_unlock(&gOpLock);
 }
 
-void ch_remote_wait_drain(void)
-{
-    pthread_mutex_lock(&gOpLock);
-    gOpDraining = true;
-    while (gOpActiveCount > 0) {
-        pthread_cond_wait(&gOpCond, &gOpLock);
+static bool ch_remote_mutex_trylock_until(pthread_mutex_t *m,
+                                          const struct timespec *deadline) {
+    for (;;) {
+        int r = pthread_mutex_trylock(m);
+        if (r == 0) return true;
+        if (r != EBUSY) return false;
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        if (now.tv_sec > deadline->tv_sec ||
+            (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)) {
+            return false;
+        }
+        usleep(5000);
     }
-    pthread_mutex_unlock(&gOpLock);
 }
 
-// Wait for any in-flight whole operation and remote call, then stop accepting
-// new ones until the caller resumes.
-void ch_remote_quiesce(bool on)
+static void ch_remote_make_deadline(struct timespec *ts, double timeoutSeconds) {
+    if (!ts) return;
+    if (timeoutSeconds < 0.0) timeoutSeconds = 0.0;
+    if (timeoutSeconds > 60.0) timeoutSeconds = 60.0;
+    clock_gettime(CLOCK_REALTIME, ts);
+    long addNs = (long)((timeoutSeconds - (double)(long)timeoutSeconds) * 1000000000.0);
+    long addSec = (long)timeoutSeconds;
+    ts->tv_sec += addSec;
+    ts->tv_nsec += addNs;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
+// Bounded variant for lifecycle teardown: waits up to timeoutSeconds for
+// admitted whole operations to finish and returns true only when drained.
+// The drain gate stays closed either way so no new operation can start.
+int ch_remote_active_operation_count(void)
 {
-    if (on) {
-        pthread_mutex_lock(&gOpLock);
-        gOpDraining = true;
-        while (gOpActiveCount > 0) {
-            pthread_cond_wait(&gOpCond, &gOpLock);
+    pthread_mutex_lock(&gOpLock);
+    int active = gOpActiveCount;
+    pthread_mutex_unlock(&gOpLock);
+    return active;
+}
+
+bool ch_remote_wait_drain_timeout(double timeoutSeconds)
+{
+    struct timespec deadline;
+    ch_remote_make_deadline(&deadline, timeoutSeconds);
+    pthread_mutex_lock(&gOpLock);
+    gOpDraining = true;
+    bool drained = true;
+    bool timedOut = false;
+    int activeAtTimeout = 0;
+    bool drainingAtTimeout = true;
+    while (gOpActiveCount > 0) {
+        int wr = pthread_cond_timedwait(&gOpCond, &gOpLock, &deadline);
+        if (wr == ETIMEDOUT) {
+            if (gOpActiveCount > 0) {
+                drained = false;
+                timedOut = true;
+                activeAtTimeout = gOpActiveCount;
+                drainingAtTimeout = gOpDraining;
+            }
+            break;
         }
-        pthread_mutex_lock(&gRemoteCallLock);
-        __atomic_store_n(&gCHQuiesced, true, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&gRemoteCallLock);
-        pthread_mutex_unlock(&gOpLock);
-    } else {
+    }
+    pthread_mutex_unlock(&gOpLock);
+    if (timedOut) {
+        int rpcBusy = 0;
+        if (pthread_mutex_trylock(&gRemoteCallLock) == 0) {
+            pthread_mutex_unlock(&gRemoteCallLock);
+        } else {
+            rpcBusy = 1;
+        }
+        ch_logf("CHRemote: wait_drain timeout=%.2fs activeOps=%d draining=%d quiesced=%d rpcLockBusy=%d\n",
+                timeoutSeconds, activeAtTimeout, drainingAtTimeout ? 1 : 0,
+                __atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE) ? 1 : 0, rpcBusy);
+    }
+    return drained;
+}
+
+bool ch_remote_wait_drain_bounded(double timeoutSeconds)
+{
+    return ch_remote_wait_drain_timeout(timeoutSeconds);
+}
+
+// Compatibility wrapper: bounded so no caller can block carrier suspend
+// forever on a stuck RPC.
+void ch_remote_wait_drain(void)
+{
+    (void)ch_remote_wait_drain_bounded(1.5);
+}
+
+// Bounded quiesce used by teardown. Waits at most timeoutSeconds for in-flight
+// operations and the per-RPC lock; if either is stuck it still marks the
+// session quiesced atomically and returns false so the caller can detach and
+// suspend the carrier instead of wedging cleanupQueue.
+bool ch_remote_quiesce_timeout(bool on, double timeoutSeconds)
+{
+    if (!on) {
+        // Re-enabling RPCs is a gate/flag transition only; never wait on a
+        // stuck RPC lock here. Individual RPCs still serialize on
+        // gRemoteCallLock once they run.
         pthread_mutex_lock(&gOpLock);
-        pthread_mutex_lock(&gRemoteCallLock);
         __atomic_store_n(&gCHQuiesced, false, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&gRemoteCallLock);
-        gOpDraining = false;
         pthread_cond_broadcast(&gOpCond);
         pthread_mutex_unlock(&gOpLock);
+        return true;
     }
+    struct timespec deadline;
+    ch_remote_make_deadline(&deadline, timeoutSeconds);
+    pthread_mutex_lock(&gOpLock);
+    gOpDraining = true;
+    bool drained = true;
+    while (gOpActiveCount > 0) {
+        int wr = pthread_cond_timedwait(&gOpCond, &gOpLock, &deadline);
+        if (wr == ETIMEDOUT) {
+            if (gOpActiveCount > 0) drained = false;
+            break;
+        }
+    }
+    bool locked = false;
+    if (drained) {
+        if (ch_remote_mutex_trylock_until(&gRemoteCallLock, &deadline)) {
+            __atomic_store_n(&gCHQuiesced, true, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&gRemoteCallLock);
+            locked = true;
+        }
+    }
+    int activeAtTimeout = gOpActiveCount;
+    bool drainingAtTimeout = gOpDraining;
+    if (!locked) __atomic_store_n(&gCHQuiesced, true, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&gOpLock);
+    if (!drained || !locked) {
+        ch_logf("CHRemote: quiesce timeout=%.2fs activeOps=%d draining=%d drained=%d rpcLock=%d\n",
+                timeoutSeconds, activeAtTimeout, drainingAtTimeout ? 1 : 0,
+                drained ? 1 : 0, locked ? 1 : 0);
+    }
+    return drained && locked;
+}
+
+// Wait (bounded) for any in-flight whole operation and remote call, then stop
+// accepting new ones until the caller resumes. Clearing quiesce does NOT
+// implicitly reopen the lifecycle drain gate; use ch_remote_end_drain() once a
+// session is actually bound again.
+void ch_remote_quiesce(bool on)
+{
+    (void)ch_remote_quiesce_timeout(on, 1.5);
+}
+
+// Bounded detach for teardown. Tries to serialize against an in-flight RPC via
+// gRemoteCallLock; on timeout still clears the global binding under
+// gCHRemoteLock (in-flight callers hold their own strong RemoteCall reference)
+// and returns false so the caller defers destroying the RemoteCall object.
+bool ch_remote_detach_session_timeout(double timeoutSeconds)
+{
+    struct timespec deadline;
+    ch_remote_make_deadline(&deadline, timeoutSeconds);
+    bool locked = ch_remote_mutex_trylock_until(&gRemoteCallLock, &deadline);
+    RemoteCall *oldProc = nil;
+    pthread_mutex_lock(&gCHRemoteLock);
+    if (gCHRemoteProc != nil) {
+        oldProc = gCHRemoteProc;
+        gCHRemoteProc = nil;
+        gCHRemotePid = 0;
+        gCHRemoteTask = 0;
+        gCHRemoteSessionID++;
+    }
+    pthread_mutex_unlock(&gCHRemoteLock);
+    if (locked) pthread_mutex_unlock(&gRemoteCallLock);
+    oldProc = nil;
+    if (!locked) {
+        ch_logf("CHRemote: detach timeout=%.2fs activeOps=%d\n",
+                timeoutSeconds, ch_remote_active_operation_count());
+    }
+    return locked;
+}
+
+bool ch_remote_rpc_idle_timeout(double timeoutSeconds)
+{
+    struct timespec deadline;
+    ch_remote_make_deadline(&deadline, timeoutSeconds);
+    pthread_mutex_lock(&gOpLock);
+    while (gOpSessionTokenCount > 0 || gOpActiveCount > 0) {
+        int wr = pthread_cond_timedwait(&gOpCond, &gOpLock, &deadline);
+        if (wr == ETIMEDOUT) break;
+    }
+    bool tokensIdle = (gOpSessionTokenCount == 0 && gOpActiveCount == 0);
+    int tokensAtTimeout = gOpSessionTokenCount;
+    int activeAtTimeout = gOpActiveCount;
+    // Keep gOpLock held through the RPC probe so no new operation/token can
+    // be admitted between the counters check and the RPC lock check.
+    bool locked = false;
+    if (tokensIdle) {
+        locked = ch_remote_mutex_trylock_until(&gRemoteCallLock, &deadline);
+        if (locked) pthread_mutex_unlock(&gRemoteCallLock);
+    }
+    pthread_mutex_unlock(&gOpLock);
+    if (!locked || !tokensIdle) {
+        if (timeoutSeconds >= 0.05) {
+            ch_logf("CHRemote: rpc idle timeout=%.2fs activeOps=%d sessionTokens=%d rpcLock=%d\n",
+                    timeoutSeconds, activeAtTimeout, tokensAtTimeout,
+                    locked ? 1 : 0);
+        }
+    }
+    return locked && tokensIdle;
+}
+
+bool ch_remote_proc_idle_timeout(RemoteCall *proc, double timeoutSeconds)
+{
+    if (!proc) return true;
+    struct timespec deadline;
+    ch_remote_make_deadline(&deadline, timeoutSeconds);
+    void *target = (__bridge void *)proc;
+    pthread_mutex_lock(&gOpLock);
+    for (;;) {
+        bool procTokens = ch_remote_token_proc_count_locked(target) > 0;
+        bool wholeOpOnBoundProc = false;
+        if (!procTokens && gOpActiveCount > gOpSessionTokenCount) {
+            pthread_mutex_lock(&gCHRemoteLock);
+            bool bound = (gCHRemoteProc != nil &&
+                          (__bridge void *)gCHRemoteProc == target);
+            pthread_mutex_unlock(&gCHRemoteLock);
+            wholeOpOnBoundProc = bound;
+        }
+        if (!procTokens && !wholeOpOnBoundProc) break;
+        int wr = pthread_cond_timedwait(&gOpCond, &gOpLock, &deadline);
+        if (wr == ETIMEDOUT) break;
+    }
+    bool tokensIdle = (ch_remote_token_proc_count_locked(target) == 0);
+    bool wholeOpBusy = false;
+    if (tokensIdle && gOpActiveCount > gOpSessionTokenCount) {
+        pthread_mutex_lock(&gCHRemoteLock);
+        bool bound = (gCHRemoteProc != nil &&
+                      (__bridge void *)gCHRemoteProc == target);
+        pthread_mutex_unlock(&gCHRemoteLock);
+        wholeOpBusy = bound;
+    }
+    bool rpcIdle = false;
+    if (tokensIdle && !wholeOpBusy) {
+        // Serialize against any in-flight RPC while still holding gOpLock so
+        // no new token/operation for this proc can be admitted in between.
+        bool locked = ch_remote_mutex_trylock_until(&gRemoteCallLock, &deadline);
+        if (locked) {
+            void *active = __atomic_load_n(&gActiveRpcProc, __ATOMIC_ACQUIRE);
+            rpcIdle = (active != target);
+            pthread_mutex_unlock(&gRemoteCallLock);
+        }
+    }
+    pthread_mutex_unlock(&gOpLock);
+    return tokensIdle && !wholeOpBusy && rpcIdle;
+}
+
+// Explicit lifecycle drain-gate reset. Only opens admission when a real,
+// non-quiesced session is bound so a stale/early bind cannot reopen the gate
+// while teardown is still in progress.
+void ch_remote_end_drain(void)
+{
+    // Reopening admission must not block on gRemoteCallLock: if an old RPC is
+    // stuck holding it, resume/reinit still has to install the new session and
+    // leave the gate open for once that RPC returns. New operations serialize
+    // on gRemoteCallLock individually.
+    pthread_mutex_lock(&gOpLock);
+    pthread_mutex_lock(&gCHRemoteLock);
+    bool haveSession = (gCHRemoteProc != nil);
+    pthread_mutex_unlock(&gCHRemoteLock);
+    bool quiesced = __atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE);
+    if (haveSession && !quiesced) {
+        gOpDraining = false;
+        pthread_cond_broadcast(&gOpCond);
+    }
+    pthread_mutex_unlock(&gOpLock);
 }
 
 // Re-enable RPCs after a newly-created session binds. Unlike quiesce(false)
 // this never clears the lifecycle drain flag: creating a RemoteCall inside an
 // admitted operation must not reopen admission while teardown is draining.
+// It is an atomic flag transition under gOpLock only (no gRemoteCallLock wait).
 void ch_remote_clear_quiesced(void)
 {
     pthread_mutex_lock(&gOpLock);
-    pthread_mutex_lock(&gRemoteCallLock);
     __atomic_store_n(&gCHQuiesced, false, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&gRemoteCallLock);
     pthread_mutex_unlock(&gOpLock);
 }
 
@@ -573,27 +1153,36 @@ uint64_t ch_r_call_addr(int timeout, uint64_t pcAddr, const char *fnName,
                         uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
 {
     pthread_mutex_lock(&gRemoteCallLock);
-    __atomic_fetch_add(&gRoundTripCount, 1, __ATOMIC_RELAXED);
-    RemoteCall *proc = ch_remote_get_session();
-    if (!proc || !pcAddr || gCHQuiesced) {
-        t_r_last_ok = false;
-        pthread_mutex_unlock(&gRemoteCallLock);
-        return 0;
-    }
-    if (proc.isBroken) {
-        t_r_last_ok = false;
-        pthread_mutex_unlock(&gRemoteCallLock);
-        return 0;
-    }
-    uint64_t args[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
-    proc.lastError = nil;
-    uint64_t ret = (uint64_t)[proc doRemoteCallStableWithTimeout:timeout
+    uint64_t ret = 0;
+    RemoteCall *proc = nil;
+    @try {
+        __atomic_fetch_add(&gRoundTripCount, 1, __ATOMIC_RELAXED);
+        proc = ch_remote_copy_session();
+        __atomic_store_n(&gActiveRpcProc, (__bridge void *)proc, __ATOMIC_RELEASE);
+        if (!proc || !pcAddr ||
+            __atomic_load_n(&gCHQuiesced, __ATOMIC_ACQUIRE)) {
+            t_r_last_ok = false;
+        } else if (proc.isBroken) {
+            t_r_last_ok = false;
+        } else {
+            uint64_t args[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+            proc.lastError = nil;
+            ret = (uint64_t)[proc doRemoteCallStableWithTimeout:timeout
                                                      functionName:(char *)(fnName ?: "rc")
                                                   functionPointer:(void *)(uintptr_t)pcAddr
                                                              args:args
                                                          argCount:8];
-    t_r_last_ok = (proc.lastError == nil && !proc.isBroken);
-    pthread_mutex_unlock(&gRemoteCallLock);
+            t_r_last_ok = (proc.lastError == nil && !proc.isBroken);
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+        t_r_last_ok = false;
+        ret = 0;
+    } @finally {
+        __atomic_store_n(&gActiveRpcProc, NULL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&gRemoteCallLock);
+    }
+    proc = nil;
     return ret;
 }
 
@@ -668,6 +1257,15 @@ uint64_t r_msg(uint64_t obj, uint64_t sel,
 {
     if (!obj || !sel) { t_r_last_ok = false; return 0; }
     return r_call_stable(R_TIMEOUT, "objc_msgSend",
+                         obj, sel, a0, a1, a2, a3, 0, 0);
+}
+
+uint64_t r_msg_timeout(int timeoutMs, uint64_t obj, uint64_t sel,
+                       uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    if (!obj || !sel) { t_r_last_ok = false; return 0; }
+    if (timeoutMs <= 0) timeoutMs = R_TIMEOUT;
+    return r_call_stable(timeoutMs, "objc_msgSend",
                          obj, sel, a0, a1, a2, a3, 0, 0);
 }
 
@@ -965,6 +1563,8 @@ static RCachedResult r_msg_main_cached(uint64_t obj, uint64_t sel,
     for (int i = 0; i < 4; i++) if (sizes[i] > R_INV_ARG_SLOT) return R_CACHED_NOT_DISPATCHED;
 
     pthread_mutex_lock(&gInvLock);
+    RCachedResult result = R_CACHED_NOT_DISPATCHED;
+    @try {
     // Entries of an older incarnation of this pid point into a dead process
     // (or, after pid reuse, into an unrelated one): forget them locally.
     for (int i = 0; i < R_INV_CACHE_CAP; i++) {
@@ -972,7 +1572,6 @@ static RCachedResult r_msg_main_cached(uint64_t obj, uint64_t sel,
             memset(&gInvCache[i], 0, sizeof(gInvCache[i]));
         }
     }
-    RCachedResult result = R_CACHED_NOT_DISPATCHED;
     do {
         if (gInvScratchPid != pid || gInvScratchGen != gen || !gInvScratch) {
             gInvScratch = r_call_stable(R_TIMEOUT, "calloc", 1, R_INV_SCRATCH, 0, 0, 0, 0, 0, 0);
@@ -1036,7 +1635,13 @@ static RCachedResult r_msg_main_cached(uint64_t obj, uint64_t sel,
         *retOut = ret;
         result = R_CACHED_OK;
     } while (0);
-    pthread_mutex_unlock(&gInvLock);
+    } @catch (NSException *ex) {
+        (void)ex;
+        result = R_CACHED_FAILED;
+        if (retOut) *retOut = 0;
+    } @finally {
+        pthread_mutex_unlock(&gInvLock);
+    }
     return result;
 }
 

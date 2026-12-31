@@ -63,7 +63,11 @@ private func clearImmutableForOverwriteIfNeeded(path: String) -> String? {
     }
 }
 
-final class laramgr: ObservableObject {
+private func laraDeferredDestroyScheduler() {
+    laramgr.shared.scheduleDeferredRemoteCallDrain()
+}
+
+class laramgr: ObservableObject {
     // Not observed by any view; keeping it out of @Published avoids invalidating
     // every mgr observer on each log line. Bounded because LogsView uses lara.log.
     var log: String = ""
@@ -138,6 +142,500 @@ final class laramgr: ObservableObject {
         _lifecycleGeneration &+= 1
         lifecycleLock.unlock()
     }
+
+    // Tracks an in-flight ds_run() and defers ds_fini until it exits. The C
+    // side also tracks ds_run + active kernel reads as a second line of
+    // defense, but Swift must never schedule ds_fini while ds_run is live.
+    private let dsRunLock = NSLock()
+    private var dsRunInFlight = false
+    private var dsRunAbortRequested = false
+    private var dsRunExitCallbacks: [() -> Void] = []
+    private var terminationInFlight = false
+
+    private func beginDsRunTracking() {
+        dsRunLock.lock()
+        dsRunInFlight = true
+        dsRunAbortRequested = false
+        dsRunLock.unlock()
+    }
+
+    private func requestDsRunAbort() {
+        dsRunLock.lock()
+        dsRunAbortRequested = true
+        dsRunLock.unlock()
+    }
+
+    private func consumeDsRunStartPermission() -> Bool {
+        dsRunLock.lock()
+        defer { dsRunLock.unlock() }
+        return !dsRunAbortRequested && !terminationInFlight
+    }
+
+    private func isDsRunActive() -> Bool {
+        dsRunLock.lock()
+        defer { dsRunLock.unlock() }
+        return dsRunInFlight
+    }
+
+    private func isTerminationInFlight() -> Bool {
+        dsRunLock.lock()
+        defer { dsRunLock.unlock() }
+        return terminationInFlight
+    }
+
+    private func endDsRunTracking() {
+        dsRunLock.lock()
+        dsRunInFlight = false
+        let callbacks = dsRunExitCallbacks
+        dsRunExitCallbacks.removeAll()
+        dsRunLock.unlock()
+        for callback in callbacks {
+            cleanupQueue.async(execute: callback)
+        }
+    }
+
+    // Runs block on cleanupQueue once no ds_run is in flight. If ds_run is
+    // already idle this invokes block synchronously on the current queue.
+    private func afterDsRunIdle(_ block: @escaping () -> Void) {
+        dsRunLock.lock()
+        if !dsRunInFlight {
+            dsRunLock.unlock()
+            block()
+            return
+        }
+        dsRunExitCallbacks.append(block)
+        dsRunLock.unlock()
+    }
+
+    private func cancelActiveDecryptForLifecycle(_ reason: String) {
+        DecryptRunCoordinator.shared.cancelActiveJobForLifecycle(reason: reason)
+    }
+
+    // Must run on cleanupQueue. Does NOT join the long-running C decrypt
+    // worker: lifecycle cancellation has already set the cooperative C cancel
+    // flag, and blocking here on the whole decrypt was leaving SpringBoard's
+    // exception port and the socket carrier live across background/termination
+    // (#94 panic). Only drain admitted CHRemote operations (bounded and
+    // cancellation-aware) before the SpringBoard RemoteCall is detached or
+    // destroyed. Extension cleanup runs before this phase; ds_fini is deferred
+    // separately until active kernel I/O has exited.
+    private func prepareRemoteCallTeardown() -> Bool {
+        let drained = ch_remote_wait_drain_timeout(0.75)
+        if !drained {
+            let activeOps = Int(ch_remote_active_operation_count())
+            logmsg("lifecycle: RemoteCall operation drain timed out after 0.75s (activeOps=\(activeOps)); proceeding with bounded detach")
+        }
+        return drained
+    }
+
+    // Must run on cleanupQueue after cy_clear_external_proc*. Bounded detach
+    // guarantees carrier teardown proceeds even if an RPC is stuck; a RemoteCall
+    // that could not be drained/detached safely is retained (never destroyed
+    // concurrently with a live call) instead of blocking cleanupQueue.
+    private var deferredDestroyProcs: [RemoteCall] = []
+    private var deferredDestroyRetryScheduled = false
+    private var deferredDestroyRetryAttempts = 0
+    // Set before ds_suspend_carrier(); deferred RemoteCall destroys must never
+    // run after carrier suspend because destroyRemoteCall needs kernel writes
+    // to restore SpringBoard thread/exception state.
+    private var carrierSuspendedForLifecycle = false
+    // Deferred RemoteCall sessions that could not be drained/detached within
+    // the bounded carrier-active window. They are retained here (leaked) so
+    // ARC can never run destroyRemoteCall after carrier suspend.
+    private var leakedDestroyProcs: [RemoteCall] = []
+    // Persistent fail-closed flag: set when lifecycle teardown did not finish
+    // cleanly (skipped/failed ds_fini or leaked RemoteCall restore state) so a
+    // later scene-active event cannot run ds_run over un-fini'd kernel state.
+    private var lifecycleReinitBlocked = false
+
+    private func drainDeferredDestroyProcs(context: String) {
+        // Must run on cleanupQueue. Never destroy RemoteCall objects while the
+        // carrier is suspended/tearing down or the kernel-I/O gate is closed.
+        if carrierSuspendedForLifecycle || ds_is_carrier_suspended() ||
+            !ds_is_ready() || !lara_ext_kernel_io_is_enabled() {
+            return
+        }
+        if deferredDestroyProcs.isEmpty {
+            cy_drain_deferred_remote_calls()
+            return
+        }
+        let pending = deferredDestroyProcs
+        deferredDestroyProcs.removeAll()
+        var stillBusy: [RemoteCall] = []
+        var destroyed = 0
+        for old in pending {
+            if carrierSuspendedForLifecycle || ds_is_carrier_suspended() ||
+                !ds_is_ready() || !lara_ext_kernel_io_is_enabled() {
+                stillBusy.append(old)
+                continue
+            }
+            if let shared = ch_remote_copy_session(), shared === old {
+                _ = ch_remote_detach_session_timeout(0.0)
+            }
+            if let shared = ch_remote_copy_session(), shared === old {
+                stillBusy.append(old)
+                continue
+            }
+            if !ch_remote_proc_idle_timeout(old, 0.0) {
+                stillBusy.append(old)
+                continue
+            }
+            old.destroy()
+            destroyed += 1
+        }
+        if !stillBusy.isEmpty {
+            deferredDestroyProcs.append(contentsOf: stillBusy)
+            if !carrierSuspendedForLifecycle && deferredDestroyRetryAttempts < 40 {
+                deferredDestroyRetryAttempts += 1
+                scheduleDeferredDestroyRetry(context: context)
+            }
+        } else {
+            deferredDestroyRetryAttempts = 0
+        }
+        cy_drain_deferred_remote_calls()
+        if destroyed > 0 {
+            logmsg("lifecycle: \(context) destroyed \(destroyed) previously deferred RemoteCall session(s)")
+        }
+    }
+
+    private func scheduleDeferredDestroyRetry(context: String) {
+        guard !carrierSuspendedForLifecycle else { return }
+        guard !deferredDestroyRetryScheduled else { return }
+        deferredDestroyRetryScheduled = true
+        cleanupQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            self.deferredDestroyRetryScheduled = false
+            guard !self.carrierSuspendedForLifecycle else { return }
+            self.drainDeferredDestroyProcs(context: "retry")
+            if !self.deferredDestroyProcs.isEmpty && self.deferredDestroyRetryAttempts < 40 {
+                self.deferredDestroyRetryAttempts += 1
+                self.scheduleDeferredDestroyRetry(context: context)
+            }
+        }
+    }
+
+    // Must run on cleanupQueue. Wait a bounded window for deferred RemoteCall
+    // destruction while the carrier and kernel-I/O gate are still active, then
+    // proceed to fail-closed suspend even if drain/detach is still stuck. No
+    // destroy retry is ever scheduled after carrier suspend.
+    private func waitForDeferredDestroyBeforeSuspend(context: String,
+                                                     generation: UInt64,
+                                                     deadline: CFAbsoluteTime,
+                                                     then: @escaping () -> Void) {
+        guard lifecycleGeneration == generation else {
+            logmsg("lifecycle: \(context) deferred RemoteCall destroy wait superseded; aborting stale continuation")
+            return
+        }
+        if deferredDestroyProcs.isEmpty {
+            then()
+            return
+        }
+        drainDeferredDestroyProcs(context: context)
+        if deferredDestroyProcs.isEmpty {
+            then()
+            return
+        }
+        if CFAbsoluteTimeGetCurrent() >= deadline {
+            logmsg("lifecycle: \(context) RemoteCall destroy still deferred at carrier suspend; retaining without post-suspend retry")
+            then()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            self.cleanupQueue.async {
+                guard self.lifecycleGeneration == generation else { return }
+                self.waitForDeferredDestroyBeforeSuspend(context: context,
+                                                         generation: generation,
+                                                         deadline: deadline,
+                                                         then: then)
+            }
+        }
+    }
+
+    private func deferDestroy(_ proc: RemoteCall, context: String) {
+        if !deferredDestroyProcs.contains(where: { $0 === proc }) {
+            deferredDestroyProcs.append(proc)
+        }
+        scheduleDeferredDestroyRetry(context: context)
+    }
+
+    // Retain RemoteCall objects whose lifecycle continuation was superseded or
+    // aborted. Letting ARC drop the last reference here could run
+    // destroyRemoteCall after the carrier was suspended or the kernel-I/O gate
+    // was closed, leaving SpringBoard's JOP/exception state unresolved.
+    private func retainSupersededRemoteCalls(_ procs: [RemoteCall?], context: String) {
+        var retained = 0
+        for case let proc? in procs {
+            if deferredDestroyProcs.contains(where: { $0 === proc }) ||
+               leakedDestroyProcs.contains(where: { $0 === proc }) {
+                continue
+            }
+            leakedDestroyProcs.append(proc)
+            retained += 1
+        }
+        if retained > 0 {
+            logmsg("lifecycle: \(context) retained \(retained) superseded RemoteCall session(s) to avoid post-suspend destroy")
+        }
+    }
+
+    // Safe entry point for ad-hoc RemoteCall objects created by rcinitDaemon
+    // callers. Always destroys on cleanupQueue while carrier/gate are active,
+    // or retains the object fail-closed if teardown has begun.
+    func destroyAdHocRemoteCall(_ proc: RemoteCall) {
+        cleanupQueue.async { [weak self] in
+            guard let self else { return }
+            self.destroyDiscardedProc(proc, context: "adhoc")
+        }
+    }
+
+    private func destroyDiscardedProc(_ proc: RemoteCall, context: String) {
+        // Must run on cleanupQueue. An init-discard proc that was never bound
+        // to the shared session has no RPC/operation token referencing it, so
+        // do not defer it just because an unrelated session's RPC is active.
+        // Never run destroyRemoteCall after carrier suspend or with the gate
+        // closed: retain the object until resume/process exit instead.
+        if carrierSuspendedForLifecycle || ds_is_carrier_suspended() ||
+            !ds_is_ready() || !lara_ext_kernel_io_is_enabled() {
+            leakedDestroyProcs.append(proc)
+            logmsg("lifecycle: \(context) leaking discarded RemoteCall session (carrier suspended/gate closed)")
+            return
+        }
+        let preserveTheme = !proc.isBroken && proc.isTargetAlive
+        cy_clear_external_proc_if_matches(proc, preserveTheme)
+        if let shared = ch_remote_copy_session(), shared === proc {
+            let detached = ch_remote_detach_session_timeout(0.25)
+            if detached && ch_remote_proc_idle_timeout(proc, 0.25) {
+                proc.destroy()
+            } else {
+                deferDestroy(proc, context: context)
+            }
+        } else if ch_remote_proc_idle_timeout(proc, 0.0) {
+            proc.destroy()
+        } else {
+            deferDestroy(proc, context: context)
+        }
+        drainDeferredDestroyProcs(context: context)
+    }
+
+    private func destroyRemoteCallsIfSafe(_ drained: Bool, _ proc: RemoteCall?,
+                                          _ yt: RemoteCall?, context: String) {
+        let detached = ch_remote_detach_session_timeout(0.25)
+        if drained && detached && !carrierSuspendedForLifecycle &&
+           !ds_is_carrier_suspended() {
+            var deferredAny = false
+            if let proc {
+                if ch_remote_proc_idle_timeout(proc, 0.0) {
+                    proc.destroy()
+                } else {
+                    deferDestroy(proc, context: context)
+                    deferredAny = true
+                }
+            }
+            if let yt, yt !== proc {
+                if ch_remote_proc_idle_timeout(yt, 0.0) {
+                    yt.destroy()
+                } else {
+                    deferDestroy(yt, context: context)
+                    deferredAny = true
+                }
+            }
+            if deferredAny {
+                logmsg("lifecycle: \(context) RemoteCall still had a live operation token after drain; destroy deferred")
+            }
+            drainDeferredDestroyProcs(context: context)
+        } else {
+            if let proc { deferDestroy(proc, context: context) }
+            if let yt, yt !== proc { deferDestroy(yt, context: context) }
+            logmsg("lifecycle: \(context) teardown did not fully drain (drain=\(drained) detach=\(detached)); carrier teardown continues, RemoteCall destroy deferred")
+        }
+    }
+
+    // Must run on cleanupQueue. Schedules extension cleanup (verified PID
+    // kill + local/SB cleanup) BEFORE the SpringBoard session is detached or
+    // the kernel-I/O gate is closed. The fast cleanup barrier is bounded;
+    // any in-flight SpringBoard cancel/release RPC runs on its own queue and
+    // is awaited asynchronously so cleanupQueue is never blocked for 10 s.
+    private func prepareExtensionCleanupBeforeTeardown(context: String,
+                                                       generation: UInt64,
+                                                       deadline: CFAbsoluteTime,
+                                                       then: @escaping () -> Void) {
+        guard lifecycleGeneration == generation else {
+            logmsg("lifecycle: \(context) extension cleanup wait superseded; aborting stale continuation")
+            return
+        }
+        // This function always runs on cleanupQueue, where a synchronous
+        // barrier would immediately return false. Kick cleanup nonblockingly,
+        // then yield cleanupQueue so the queued cleanup bodies run before the
+        // generation-guarded idle check without a false timeout log or 50 ms
+        // polling latency when cleanup is already fast.
+        lara_cleanup_extension_sessions_kick()
+        cleanupQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.lifecycleGeneration == generation else {
+                self.logmsg("lifecycle: \(context) extension cleanup wait superseded; aborting stale continuation")
+                return
+            }
+            self.waitForExtensionCleanupIdle(context: context, logged: false,
+                                             generation: generation, deadline: deadline,
+                                             then: then)
+        }
+    }
+
+    private func waitForExtensionCleanupIdle(context: String, logged: Bool,
+                                            generation: UInt64,
+                                            deadline: CFAbsoluteTime,
+                                            then: @escaping () -> Void) {
+        guard lifecycleGeneration == generation else {
+            logmsg("lifecycle: \(context) extension cleanup wait superseded; aborting stale continuation")
+            return
+        }
+        if lara_ext_cleanup_is_idle() {
+            then()
+            return
+        }
+        if !logged {
+            logmsg("lifecycle: \(context) waiting for extension cleanup/SpringBoard RPC idle before detach")
+        }
+        if CFAbsoluteTimeGetCurrent() >= deadline {
+            logmsg("lifecycle: \(context) extension cleanup/RPC idle wait timed out; continuing with bounded teardown")
+            then()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            self.cleanupQueue.async {
+                guard self.lifecycleGeneration == generation else {
+                    self.logmsg("lifecycle: \(context) extension cleanup wait superseded; aborting stale continuation")
+                    return
+                }
+                self.waitForExtensionCleanupIdle(context: context, logged: true,
+                                                generation: generation, deadline: deadline,
+                                                then: then)
+            }
+        }
+    }
+
+    private func leakDeferredDestroyProcsAtSuspend(context: String) {
+        // Close the C destroy gate before snapshotting either list so no drain
+        // can run between the leak snapshot and carrier suspension.
+        cy_pause_deferred_remote_call_destroys()
+        if !deferredDestroyProcs.isEmpty {
+            let n = deferredDestroyProcs.count
+            leakedDestroyProcs.append(contentsOf: deferredDestroyProcs)
+            deferredDestroyProcs.removeAll()
+            deferredDestroyRetryAttempts = 0
+            logmsg("lifecycle: \(context) leaking \(n) deferred RemoteCall session(s) at carrier suspend (no post-suspend destroy)")
+        }
+        cy_leak_deferred_remote_calls_at_suspend()
+    }
+
+    // Must run on cleanupQueue after extension cleanup and RemoteCall destroy.
+    // Closes the kernel-I/O gate and suspends the carrier as soon as cleanup
+    // reads and kernel I/O are idle. Never gates carrier suspend on the whole
+    // decrypt worker or a pending PID wait; at the hard deadline it closes the
+    // gate and suspends fail-closed so an app-switcher SIGKILL cannot hit a
+    // live socket carrier (#94), while always continuing teardown.
+    private func closeGateAndSuspendCarrierWhenIdle(context: String, logged: Bool = false,
+                                                   generation: UInt64,
+                                                   deadline: CFAbsoluteTime,
+                                                   then: @escaping () -> Void) {
+        guard lifecycleGeneration == generation else {
+            logmsg("lifecycle: \(context) carrier suspend wait superseded; aborting stale continuation")
+            return
+        }
+        if lara_ext_cleanup_is_idle() && ds_is_kernel_io_idle() {
+            let gateClosed = lara_ext_set_kernel_io_enabled(false)
+            if gateClosed && ds_is_kernel_io_idle() {
+                self.leakDeferredDestroyProcsAtSuspend(context: context)
+                cy_pause_deferred_remote_call_destroys()
+                carrierSuspendedForLifecycle = true
+                ds_suspend_carrier()
+                then()
+                return
+            }
+            logmsg("lifecycle: \(context) kernel I/O gate not idle after close (closed=\(gateClosed)); waiting briefly for kernel I/O idle")
+        } else if !logged {
+            logmsg("lifecycle: \(context) waiting for kernel I/O/cleanup idle before carrier suspend")
+        }
+        if CFAbsoluteTimeGetCurrent() >= deadline {
+            _ = lara_ext_set_kernel_io_enabled(false)
+            if ds_is_run_active() {
+                // Cancel active init before fail-closed suspend so it stops
+                // touching the carrier; the bounded gSockLock wait prevents
+                // cleanupQueue from wedging on in-flight kernel I/O.
+                logmsg("lifecycle: \(context) active exploit init at suspend deadline; requesting cancel before fail-closed suspend")
+                ds_request_cancel()
+            }
+            logmsg("lifecycle: \(context) kernel I/O/cleanup idle wait timed out (cleanupIdle=\(lara_ext_cleanup_is_idle()) kioIdle=\(ds_is_kernel_io_idle())); suspending carrier fail-closed")
+            self.leakDeferredDestroyProcsAtSuspend(context: context)
+            carrierSuspendedForLifecycle = true
+            ds_suspend_carrier()
+            then()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            self.cleanupQueue.async {
+                guard self.lifecycleGeneration == generation else {
+                    self.logmsg("lifecycle: \(context) carrier suspend wait superseded; aborting stale continuation")
+                    return
+                }
+                self.closeGateAndSuspendCarrierWhenIdle(context: context, logged: true,
+                                                        generation: generation, deadline: deadline,
+                                                        then: then)
+            }
+        }
+    }
+
+    // Must run on cleanupQueue. Uses the nonblocking ds_fini_nowait poll and
+    // retries asynchronously (never a synchronous 2 s ds_fini wait on the
+    // serial cleanup queue); never reinitializes while teardown is pending.
+    private func finishDsTeardownBounded(context: String, generation: UInt64,
+                                         attempt: Int = 0,
+                                         completion: @escaping (Bool) -> Void) {
+        guard lifecycleGeneration == generation else { return }
+        if DecryptRunCoordinator.shared.hasActiveDecryptJob() {
+            if attempt < 40 {
+                if attempt == 0 {
+                    logmsg("lifecycle: \(context) decrypt worker still active; deferring ds_fini")
+                }
+                cleanupQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.finishDsTeardownBounded(context: context, generation: generation,
+                                                  attempt: attempt + 1, completion: completion)
+                }
+                return
+            }
+            logmsg("lifecycle: \(context) decrypt worker still active after bounded wait; leaving kernel state fail-closed (no reinit)")
+            completion(false)
+            return
+        }
+        _ = lara_ext_set_kernel_io_enabled(false)
+        let ok = ds_fini_nowait()
+        if ok {
+            completion(true)
+            return
+        }
+        if attempt < 6 {
+            logmsg("lifecycle: \(context) ds_fini deferred; retrying (\(attempt + 1)/6)")
+            cleanupQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.finishDsTeardownBounded(context: context, generation: generation,
+                                              attempt: attempt + 1, completion: completion)
+            }
+            return
+        }
+        logmsg("lifecycle: \(context) ds_fini still deferred; leaving kernel state fail-closed (no reinit)")
+        completion(false)
+    }
+
+    // Explicit bounded barrier retained for compatibility with non-lifecycle
+    // callers. Lifecycle paths use prepareExtensionCleanupBeforeTeardown()
+    // before detaching the session/closing the kernel-I/O gate.
+    private func finishExtensionCleanupBarrier(_ timeoutSeconds: Double = 1.0) {
+        let drained = lara_cleanup_extension_sessions_bounded(timeoutSeconds)
+        if !drained {
+            logmsg("lifecycle: extension cleanup barrier timed out after \(timeoutSeconds)s; continuing with deferred reset")
+        }
+    }
     var lifecycleTeardownInFlight = false
     var sceneIsActive = false
     var wasDsReadyBeforeLifecycle = false
@@ -150,15 +648,25 @@ final class laramgr: ObservableObject {
     var pendingTeardownWaitSeconds: Double = 3.0
     var respringInProgress: Bool = false
     @Published private(set) var backgroundSuspendInFlight = false
+    private var backgroundSuspendGeneration: UInt64 = 0
     private let sceneResume = SceneResume()
-    private var dsRunSignal: DispatchSemaphore?
     var sceneTransitioning: Bool { backgroundSuspendInFlight || sceneResume.running }
     
     static let shared = laramgr()
     static let fontpath = "/System/Library/Fonts/Core/SFUI.ttf"
     static let italicfontpath = "/System/Library/Fonts/Core/SFUIItalic.ttf"
     static let monofontpath = "/System/Library/Fonts/Core/SFUIMono.ttf"
-    init() {}
+    init() {
+        cy_set_deferred_destroy_scheduler(laraDeferredDestroyScheduler)
+    }
+
+    func scheduleDeferredRemoteCallDrain() {
+        // Spaced retry so a busy CHRemote RPC does not burn all 40 attempts in
+        // a tight cleanupQueue loop.
+        cleanupQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.drainDeferredDestroyProcs(context: "deferred")
+        }
+    }
 
     struct AppInfo {
         let executable: String
@@ -169,7 +677,14 @@ final class laramgr: ObservableObject {
     }
     
     func run(completion: ((Bool) -> Void)? = nil) {
-        guard !dsrunning, !lifecycleTeardownInFlight else {
+        guard !lifecycleReinitBlocked else {
+            print("[run] blocked: previous lifecycle teardown did not finish cleanly")
+            fflush(stdout)
+            dsstatus = L("Teardown did not finish cleanly — respring or relaunch lara")
+            completion?(false)
+            return
+        }
+        guard !dsrunning, !lifecycleTeardownInFlight, !isTerminationInFlight() else {
             let why = dsrunning ? "exploit already running" : "lifecycle teardown in progress"
             print("[run] blocked: \(why)")
             fflush(stdout)
@@ -193,6 +708,18 @@ final class laramgr: ObservableObject {
             logmsg("(offs) no signed profile for \(machine)/\(build); exploit disabled gracefully. Supported: iOS 27.0–27.2.1.")
             completion?(false)
             return
+        }
+        // A background transition before the first successful exploit can leave
+        // the carrier suspended and the extension kernel-I/O gate closed. Clear
+        // the carrier suspension before a fresh ds_run() while keeping the
+        // bridge I/O gate fail-closed until ds_run succeeds.
+        if !dsready && (carrierSuspendedForLifecycle || ds_is_carrier_suspended()) {
+            ds_prepare_carrier_reinit()
+            carrierSuspendedForLifecycle = false
+            _ = lara_ext_set_kernel_io_enabled(true)
+            wasDsReadyBeforeLifecycle = false
+            wasRcReadyBeforeLifecycle = false
+            logmsg("lifecycle: prepared suspended carrier for fresh exploit run")
         }
         dsrunning = true
         dsready = false
@@ -237,23 +764,48 @@ final class laramgr: ObservableObject {
             }
         }
         
-        let runSignal = DispatchSemaphore(value: 0)
-        dsRunSignal = runSignal
+        // Clear any stale cancel token before scheduling this run; a cancel
+        // requested after this point (including before ds_run starts) stays set
+        // so the queued init aborts instead of clearing it itself.
+        ds_clear_cancel()
+        beginDsRunTracking()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = ds_run()
-            // Wake a synchronous termination waiting for ds_run to exit before
-            // it calls ds_fini()/krw_fini() on the cleanup queue.
-            runSignal.signal()
+            guard let self else { return }
+            let proceed = self.consumeDsRunStartPermission()
+            let result = proceed ? ds_run() : -99
+            self.endDsRunTracking()
             
             DispatchQueue.main.async {
-                guard let self else { return }
-                if self.dsRunSignal === runSignal { self.dsRunSignal = nil }
                 self.dsrunning = false
+                if self.isTerminationInFlight() {
+                    completion?(false)
+                    return
+                }
                 let success = result == 0 && ds_is_ready()
+                if success && self.lifecycleTeardownInFlight {
+                    // Termination/teardown is already in progress (ds_fini is
+                    // deferred on ds_run exit); never republish dsready now.
+                    self.dsprogress = 1.0
+                    completion?(success)
+                    return
+                }
                 if success {
                     self.dsready = true
                     self.dsfailed = false
                     self.hasOffsets = true
+                    if self.sceneIsActive && !self.backgroundSuspendInFlight &&
+                       !self.lifecycleTeardownInFlight {
+                        _ = lara_ext_set_kernel_io_enabled(true)
+                        // Reinit is ready: open the carrier I/O gate and resume
+                        // deferred-destroy processing.
+                        ds_clear_carrier_suspension()
+                        self.cleanupQueue.async { [weak self] in
+                            guard let self else { return }
+                            self.carrierSuspendedForLifecycle = false
+                            cy_resume_deferred_remote_call_destroys()
+                            self.drainDeferredDestroyProcs(context: "run-success")
+                        }
+                    }
                     self.mteSafeMode = ds_hw_mte_enabled() != 0 && ds_mte_carrier_only() != 0
                     self.mteDegradedMode = ds_hw_mte_enabled() != 0 && ds_mte_degraded_mode() != 0
                     if self.mteSafeMode {
@@ -314,6 +866,7 @@ final class laramgr: ObservableObject {
     
     func cancelRun() {
         guard dsrunning else { return }
+        requestDsRunAbort()
         ds_request_cancel()
         dsstatus = L("Cancelling...")
         print("[run] cancel requested")
@@ -441,6 +994,7 @@ final class laramgr: ObservableObject {
             pendingTeardownCompletion = completion
             pendingTeardownReinitAfter = reinitAfter
             pendingTeardownWaitSeconds = waitSeconds
+            requestDsRunAbort()
             ds_request_cancel()
             logmsg("lifecycle teardown deferred until exploit init exits (\(reason))")
             return
@@ -456,6 +1010,8 @@ final class laramgr: ObservableObject {
             return
         }
         lifecycleTeardownInFlight = true
+        cancelActiveDecryptForLifecycle(reason)
+        requestDsRunAbort()
         sceneResume.invalidate()
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
@@ -468,6 +1024,7 @@ final class laramgr: ObservableObject {
             wasDsReadyBeforeLifecycle = false
             wasRcReadyBeforeLifecycle = false
         }
+        let generation = lifecycleGeneration
         let proc = sbProc
         let yt = ytProc
         sbProc = nil
@@ -486,89 +1043,175 @@ final class laramgr: ObservableObject {
         logmsg("lifecycle teardown (\(reason)): hadDs=\(hadDs) hadRc=\(hadRc)")
         print("[lifecycle] perform teardown begin reason=\(reason) hadDs=\(hadDs) hadRc=\(hadRc) proc=\(proc != nil) yt=\(yt != nil)")
         fflush(stdout)
-        let sem = DispatchSemaphore(value: 0)
-        cleanupQueue.async {
-            print("[lifecycle] cleanupQueue: destroy remote call begin")
-            fflush(stdout)
-            ch_remote_wait_drain()
-            cy_clear_external_proc()
-            proc?.destroy()
-            print("[lifecycle] cleanupQueue: destroy remote call done; yt begin")
-            fflush(stdout)
-            yt?.destroy()
-            print("[lifecycle] cleanupQueue: ds_fini begin")
-            fflush(stdout)
-            ds_fini()
-            print("[lifecycle] cleanupQueue: ds_fini done")
-            fflush(stdout)
-            sem.signal()
-        }
-        let waitResult = sem.wait(timeout: .now() + waitSeconds)
-        let done = (waitResult == .success)
-        print("[lifecycle] perform teardown wait=\(done ? "done" : "TIMEOUT") reason=\(reason)")
-        fflush(stdout)
-        if !done {
-            // Cleanup is still running on cleanupQueue; keep the teardown flag
-            // set and do not trigger respring/reinit over live kernel state.
-            self.logmsg("lifecycle teardown timed out (\(reason)); not reinitializing")
-            cleanupQueue.async { [weak self] in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.lifecycleTeardownInFlight = false
-                    self.logmsg("lifecycle teardown finished late (\(reason))")
-                    completion?()
-                    if reinitAfter && self.sceneIsActive {
-                        self.maybeReinitAfterLifecycle()
+        // Teardown is fully asynchronous: never block the caller/main thread.
+        let extensionDeadline = CFAbsoluteTimeGetCurrent() + 11.0
+        cleanupQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.lifecycleGeneration == generation else {
+                self.retainSupersededRemoteCalls([proc, yt], context: "teardown \(reason)")
+                return
+            }
+            self.drainDeferredDestroyProcs(context: "teardown-start")
+            // Extension SB cancel/release and verified PID cleanup must run
+            // while the session is still bound and the kernel-I/O gate is open.
+            self.prepareExtensionCleanupBeforeTeardown(context: "teardown \(reason)",
+                                                       generation: generation,
+                                                       deadline: extensionDeadline) { [weak self] in
+                guard let self else { return }
+                guard self.lifecycleGeneration == generation else {
+                    self.retainSupersededRemoteCalls([proc, yt], context: "teardown \(reason)")
+                    return
+                }
+                // Destroy RemoteCall while the carrier is still active and the
+                // kernel-I/O gate is open: destroyRemoteCall restores the
+                // synthetic SpringBoard worker/exception port via kernel writes.
+                print("[lifecycle] perform teardown (\(reason)): RemoteCall teardown before carrier suspend")
+                fflush(stdout)
+                let drained = self.prepareRemoteCallTeardown()
+                cy_clear_external_proc()
+                self.destroyRemoteCallsIfSafe(drained, proc, yt, context: "teardown \(reason)")
+                print("[lifecycle] cleanupQueue: destroy remote call done")
+                fflush(stdout)
+                let destroyDeadline = CFAbsoluteTimeGetCurrent() + 0.5
+                self.waitForDeferredDestroyBeforeSuspend(context: "teardown \(reason)",
+                                                         generation: generation,
+                                                         deadline: destroyDeadline) { [weak self] in
+                    guard let self, self.lifecycleGeneration == generation else { return }
+                    let destroyPending = !self.deferredDestroyProcs.isEmpty
+                    let suspendDeadline = CFAbsoluteTimeGetCurrent() + 1.0
+                    self.closeGateAndSuspendCarrierWhenIdle(context: "teardown \(reason)",
+                                                            generation: generation,
+                                                            deadline: suspendDeadline) { [weak self] in
+                        guard let self, self.lifecycleGeneration == generation else { return }
+                        print("[lifecycle] perform teardown (\(reason)): carrier suspended after RemoteCall teardown")
+                        fflush(stdout)
+                        self.finishDsTeardownBounded(context: "teardown \(reason)",
+                                                     generation: generation) { canReinit in
+                            DispatchQueue.main.async {
+                                guard self.lifecycleGeneration == generation else { return }
+                                let clean = canReinit && !destroyPending
+                                if !clean {
+                                    // Never leave reinit armed after an unclean
+                                    // teardown (skipped/failed ds_fini or leaked
+                                    // RemoteCall restore state).
+                                    self.wasDsReadyBeforeLifecycle = false
+                                    self.wasRcReadyBeforeLifecycle = false
+                                    self.lifecycleReinitBlocked = true
+                                    self.logmsg("lifecycle: teardown \(reason) not clean (ds_fini=\(canReinit) destroyPending=\(destroyPending)); blocking reinit until respring/relaunch")
+                                }
+                                self.lifecycleTeardownInFlight = false
+                                self.logmsg("lifecycle teardown done (\(reason))")
+                                completion?()
+                                if clean && reinitAfter && self.sceneIsActive {
+                                    self.maybeReinitAfterLifecycle()
+                                }
+                            }
+                        }
                     }
                 }
             }
-            return
-        }
-        lifecycleTeardownInFlight = false
-        self.logmsg("lifecycle teardown done (\(reason))")
-        completion?()
-        if reinitAfter && self.sceneIsActive {
-            self.maybeReinitAfterLifecycle()
         }
     }
 
     func terminateForLifecycle() {
+        print("[lifecycle] terminateForLifecycle dsrunning=\(dsrunning) dsRunActive=\(isDsRunActive())")
+        fflush(stdout)
+        dsRunLock.lock()
+        terminationInFlight = true
+        dsRunLock.unlock()
+        if lifecycleTeardownInFlight {
+            // Another lifecycle teardown is already running and owns the
+            // cleanup -> gate-close -> suspend ordering; just propagate
+            // cancellation so it can drain and suspend safely.
+            cancelActiveDecryptForLifecycle("termination")
+            requestDsRunAbort()
+            logmsg("lifecycle termination: teardown already in flight; cancellation propagated")
+            return
+        }
+        lifecycleTeardownInFlight = true
+        cancelActiveDecryptForLifecycle("termination")
         sceneIsActive = false
         sceneResume.invalidate()
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
-        ds_request_cancel()
-        if dsrunning, let signal = dsRunSignal {
-            // ds_run may still be touching ANE/KRW state; wait briefly for it
-            // to exit before ds_fini() runs on the cleanup queue.
-            if signal.wait(timeout: .now() + 2) == .timedOut {
-                print("[lifecycle] termination: exploit init still running")
-                fflush(stdout)
-            }
-        }
+        requestDsRunAbort()
+        // Do not call ds_request_cancel() here: S79's ds_kio_allowed() rejects
+        // kernel writes once krw_cancel_requested() is set, which would make
+        // destroyRemoteCall unable to restore SpringBoard state. Request krw
+        // cancellation only after RemoteCall destroy has completed (or let
+        // ds_fini request it after carrier suspend).
+        let generation = lifecycleGeneration
         let proc = sbProc
         let yt = ytProc
         sbProc = nil
         ytProc = nil
         rcready = false
         rcrunning = false
+        rcLastError = nil
         dsready = false
         dsrunning = false
-        // Never destroy resources concurrently with a still-running resume.
-        // Only termination gets a bounded last-chance wait, never activation.
-        let done = DispatchSemaphore(value: 0)
-        cleanupQueue.async {
-            ch_remote_wait_drain()
-            cy_clear_external_proc()
-            proc?.destroy()
-            yt?.destroy()
-            ds_fini()
-            done.signal()
+        // No blocking waits on the caller/main thread: extension cleanup,
+        // RemoteCall destroy (while carrier/kernel writes are still active),
+        // then gate close/carrier suspend and bounded ds_fini on cleanupQueue.
+        let extensionDeadline = CFAbsoluteTimeGetCurrent() + 11.0
+        cleanupQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.lifecycleGeneration == generation else {
+                self.retainSupersededRemoteCalls([proc, yt], context: "termination")
+                return
+            }
+            self.drainDeferredDestroyProcs(context: "termination-start")
+            self.prepareExtensionCleanupBeforeTeardown(context: "termination",
+                                                       generation: generation,
+                                                       deadline: extensionDeadline) { [weak self] in
+                guard let self else { return }
+                guard self.lifecycleGeneration == generation else {
+                    self.retainSupersededRemoteCalls([proc, yt], context: "termination")
+                    return
+                }
+                let drained = self.prepareRemoteCallTeardown()
+                cy_clear_external_proc()
+                self.destroyRemoteCallsIfSafe(drained, proc, yt, context: "termination")
+                let destroyDeadline = CFAbsoluteTimeGetCurrent() + 0.5
+                self.waitForDeferredDestroyBeforeSuspend(context: "termination",
+                                                         generation: generation,
+                                                         deadline: destroyDeadline) { [weak self] in
+                    guard let self, self.lifecycleGeneration == generation else { return }
+                    if self.deferredDestroyProcs.isEmpty {
+                        // RemoteCall destroy finished while kernel writes were
+                        // still allowed; now cancel any in-flight ds_run.
+                        ds_request_cancel()
+                    }
+                    let suspendDeadline = CFAbsoluteTimeGetCurrent() + 1.0
+                    self.closeGateAndSuspendCarrierWhenIdle(context: "termination",
+                                                            generation: generation,
+                                                            deadline: suspendDeadline) { [weak self] in
+                        guard let self, self.lifecycleGeneration == generation else { return }
+                        print("[lifecycle] termination: carrier suspended after RemoteCall teardown")
+                        fflush(stdout)
+                        self.finishDsTeardownBounded(context: "termination",
+                                                     generation: generation) { _ in
+                            DispatchQueue.main.async {
+                                guard self.lifecycleGeneration == generation else { return }
+                                self.lifecycleTeardownInFlight = false
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if done.wait(timeout: .now() + 2) == .timedOut {
-            print("[lifecycle] termination cleanup still pending")
+    }
+
+    private func abandonSupersededBackground(generation: UInt64,
+                                             completion: @escaping () -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { completion(); return }
+            guard self.backgroundSuspendInFlight,
+                  self.backgroundSuspendGeneration == generation else { return }
+            self.backgroundSuspendInFlight = false
+            self.logmsg("lifecycle background: suspend continuation superseded; cleared stale state")
+            completion()
         }
-        lifecycleTeardownInFlight = false
     }
 
     // Backgrounding keeps the kernel exploit/KRW/socket carrier alive but tears
@@ -583,6 +1226,10 @@ final class laramgr: ObservableObject {
         sceneIsActive = false
         let alreadyInactive = appInBackground
         appInBackground = true
+        // A brief inactive/background transition is expected when App Decrypt
+        // launches the target app. Preserve pending launch/return state; only
+        // an already-started decrypt worker must cancel before carrier suspend.
+        DecryptRunCoordinator.shared.suspendForBackgroundLifecycle(reason: "background")
         guard !alreadyInactive, !backgroundSuspendInFlight, !lifecycleTeardownInFlight else {
             completion()
             return
@@ -591,6 +1238,8 @@ final class laramgr: ObservableObject {
         sceneResume.invalidate(suspended: dsready)
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
+        let generation = lifecycleGeneration
+        backgroundSuspendGeneration = generation
         let hadRc = wasRcReadyBeforeLifecycle || rcready || rcrunning || sbProc != nil || ytProc != nil
         if ds_hw_mte_enabled() != 0 && !rcready && sbProc == nil && ytProc == nil {
             wasRcReadyBeforeLifecycle = false
@@ -607,35 +1256,74 @@ final class laramgr: ObservableObject {
         print("[lifecycle] suspendForBackground begin hadRc=\(hadRc) proc=\(proc != nil) yt=\(yt != nil)")
         fflush(stdout)
         logmsg("lifecycle background: suspending RemoteCall/carrier (hadRc=\(hadRc)); exploit context preserved")
+        let extensionDeadline = CFAbsoluteTimeGetCurrent() + 11.0
         cleanupQueue.async { [weak self] in
-            // Wait for any in-flight whole SpringBoard operation before
-            // touching overlays, clearing session or destroying RemoteCall.
-            ch_remote_wait_drain()
-            if let proc, !proc.isBroken && proc.isTargetAlive {
-                cy_stop_all_status_overlays()
+            guard let self else { return }
+            guard self.lifecycleGeneration == generation else {
+                self.retainSupersededRemoteCalls([proc, yt], context: "background")
+                self.logmsg("lifecycle background: cleanup superseded; aborting stale continuation")
+                self.abandonSupersededBackground(generation: generation, completion: completion)
+                return
             }
-            let preserveTheme = (proc != nil && !proc!.isBroken && proc!.isTargetAlive)
-            cy_quiesce_external_proc()
-            cy_clear_external_proc_preserving_theme(preserveTheme)
-            proc?.destroy()
-            yt?.destroy()
-            // Terminus-only safety: always restore the kernel socket queue and
-            // stop the runtime on background. Leaving the Terminus socket carrier
-            // active across background makes an app-switcher SIGKILL tear down a
-            // socket whose receive queue points at our user page (#94 panic).
-            // Foreground resume reinitializes the Terminus runtime over the
-            // cached slide/context via ds_resume_carrier().
-            ds_suspend_carrier()
-            print("[lifecycle] suspendForBackground: carrier suspended (socket queue restored; runtime retained)")
-            print("[lifecycle] suspendForBackground cleanup done (carrier suspended)")
-            fflush(stdout)
-            DispatchQueue.main.async {
+            self.drainDeferredDestroyProcs(context: "background-start")
+            // Terminus-only safety: extension cleanup must finish while the
+            // session/gate are open, then RemoteCall is destroyed while the
+            // carrier is still active (destroy needs kernel writes), then
+            // restore the kernel socket queue and stop the runtime on
+            // background. Leaving the socket carrier active across background
+            // makes an app-switcher SIGKILL tear down a socket whose receive
+            // queue points at our user page (#94 panic).
+            self.prepareExtensionCleanupBeforeTeardown(context: "background",
+                                                       generation: generation,
+                                                       deadline: extensionDeadline) { [weak self] in
                 guard let self else { return }
-                self.backgroundSuspendInFlight = false
-                completion()
-                if self.sceneIsActive && !self.lifecycleTeardownInFlight {
-                    if self.dsready { self.sceneResume.grantResume() }
-                    self.handleSceneBecameActive()
+                guard self.lifecycleGeneration == generation else {
+                    self.retainSupersededRemoteCalls([proc, yt], context: "background")
+                    self.abandonSupersededBackground(generation: generation, completion: completion)
+                    return
+                }
+                let drained = self.prepareRemoteCallTeardown()
+                if drained, let proc, !proc.isBroken && proc.isTargetAlive {
+                    cy_stop_all_status_overlays()
+                }
+                let preserveTheme = (proc != nil && !proc!.isBroken && proc!.isTargetAlive)
+                cy_quiesce_external_proc()
+                cy_clear_external_proc_preserving_theme(preserveTheme)
+                self.destroyRemoteCallsIfSafe(drained, proc, yt, context: "background")
+                self.drainDeferredDestroyProcs(context: "background-end")
+                let destroyDeadline = CFAbsoluteTimeGetCurrent() + 0.5
+                self.waitForDeferredDestroyBeforeSuspend(context: "background",
+                                                         generation: generation,
+                                                         deadline: destroyDeadline) { [weak self] in
+                    guard let self else { return }
+                    guard self.lifecycleGeneration == generation else {
+                        self.abandonSupersededBackground(generation: generation, completion: completion)
+                        return
+                    }
+                    let suspendDeadline = CFAbsoluteTimeGetCurrent() + 1.0
+                    self.closeGateAndSuspendCarrierWhenIdle(context: "background",
+                                                            generation: generation,
+                                                            deadline: suspendDeadline) { [weak self] in
+                    guard let self else { return }
+                    guard self.lifecycleGeneration == generation else {
+                        self.abandonSupersededBackground(generation: generation, completion: completion)
+                        return
+                    }
+                    print("[lifecycle] suspendForBackground: carrier suspended (socket queue restored; runtime retained)")
+                    fflush(stdout)
+                    if DecryptRunCoordinator.shared.hasActiveDecryptJob() {
+                        self.logmsg("lifecycle background: decrypt worker still unwinding; RemoteCall already destroyed, carrier suspended")
+                    }
+                    DispatchQueue.main.async {
+                        guard self.lifecycleGeneration == generation else { return }
+                        self.backgroundSuspendInFlight = false
+                        completion()
+                        if self.sceneIsActive && !self.lifecycleTeardownInFlight {
+                            if self.dsready { self.sceneResume.grantResume() }
+                            self.handleSceneBecameActive()
+                        }
+                    }
+                }
                 }
             }
         }
@@ -648,6 +1336,15 @@ final class laramgr: ObservableObject {
         let started = sceneResume.start(on: cleanupQueue, operation: { ds_resume_carrier() }) { [weak self] result in
             guard let self, self.lifecycleGeneration == generation, self.sceneIsActive,
                   self.dsready, !self.lifecycleTeardownInFlight, !self.backgroundSuspendInFlight else { return }
+            if result == 0 {
+                _ = lara_ext_set_kernel_io_enabled(true)
+                self.cleanupQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.carrierSuspendedForLifecycle = false
+                    cy_resume_deferred_remote_call_destroys()
+                    self.drainDeferredDestroyProcs(context: "resume")
+                }
+            }
             self.objectWillChange.send()
             let resumeMs = (CFAbsoluteTimeGetCurrent() - resumeStart) * 1000.0
             print(String(format: "[lifecycle] resumeAfterBackground carrier=%d hadRc=%d resume_ms=%.1f", result, self.wasRcReadyBeforeLifecycle ? 1 : 0, resumeMs))
@@ -669,7 +1366,20 @@ final class laramgr: ObservableObject {
             if self.wasRcReadyBeforeLifecycle {
                 self.wasRcReadyBeforeLifecycle = false
                 self.logmsg("lifecycle foreground: carrier resumed (\(result)); reinitializing RemoteCall only")
-                self.rcinitRecovering(process: "SpringBoard", migbypass: false)
+                let reinit = { [weak self] in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.lifecycleGeneration == generation,
+                              self.sceneIsActive, self.dsready,
+                              !self.lifecycleTeardownInFlight,
+                              !self.backgroundSuspendInFlight else { return }
+                        self.rcinitRecovering(process: "SpringBoard", migbypass: false)
+                    }
+                }
+                if DecryptRunCoordinator.shared.hasActiveDecryptJob() {
+                    DecryptRunCoordinator.shared.afterActiveDecryptJob { reinit() }
+                } else {
+                    reinit()
+                }
             } else {
                 self.logmsg("lifecycle foreground: carrier resumed (\(result)); exploit context preserved")
             }
@@ -690,10 +1400,12 @@ final class laramgr: ObservableObject {
             // A quarantined broken session cannot be reused on the same
             // SpringBoard process; a respring clears the quarantine.
             if let error = self.rcLastError, error.contains("respring before reinitializing") {
-                // A background/home suspend can quarantine the stale session;
-                // clear the quarantine gate and retry a clean rebuild.
-                rc_term_quarantine_clear_all()
-                self.logmsg("lifecycle foreground: cleared stale RemoteCall quarantine; retrying")
+                // Never auto-clear a quarantine while the old SpringBoard
+                // task/worker may still be alive: retrying on the same
+                // SpringBoard could reattach over unresolved JOP/exception
+                // state. Require a respring/relaunch instead.
+                self.logmsg("lifecycle foreground: RemoteCall session quarantined; respring required before retry")
+                return
             }
             guard attempts > 1, self.sceneIsActive, self.dsready, !self.backgroundSuspendInFlight else { return }
             self.logmsg("lifecycle foreground: RemoteCall init failed; cleaning stale state and retrying")
@@ -710,6 +1422,7 @@ final class laramgr: ObservableObject {
 
     private func rebuildStaleRemoteCall(_ proc: RemoteCall, reason: String) {
         logmsg("lifecycle foreground: \(reason); tearing down stale RemoteCall and reinitializing")
+        cancelActiveDecryptForLifecycle("stale_remote_call")
         sceneResume.invalidate()
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
@@ -718,15 +1431,39 @@ final class laramgr: ObservableObject {
         sbProc = nil
         ytProc = nil
         let generation = lifecycleGeneration
+        let deadline = CFAbsoluteTimeGetCurrent() + 11.0
         cleanupQueue.async { [weak self] in
-            ch_remote_wait_drain()
-            cy_clear_external_proc()
-            proc.destroy()
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.lifecycleGeneration == generation,
-                      self.sceneIsActive, self.dsready,
-                      !self.backgroundSuspendInFlight, !self.lifecycleTeardownInFlight else { return }
-                self.rcinitRecovering(process: "SpringBoard", migbypass: false)
+            guard let self else { return }
+            guard self.lifecycleGeneration == generation else {
+                self.retainSupersededRemoteCalls([proc, nil], context: "stale-remote-call")
+                return
+            }
+            self.drainDeferredDestroyProcs(context: "stale-rc-start")
+            self.prepareExtensionCleanupBeforeTeardown(context: "stale-remote-call",
+                                                       generation: generation,
+                                                       deadline: deadline) { [weak self] in
+                guard let self else { return }
+                guard self.lifecycleGeneration == generation else {
+                    self.retainSupersededRemoteCalls([proc, nil], context: "stale-remote-call")
+                    return
+                }
+                let drained = self.prepareRemoteCallTeardown()
+                cy_clear_external_proc()
+                self.destroyRemoteCallsIfSafe(drained, proc, nil, context: "stale-remote-call")
+                self.drainDeferredDestroyProcs(context: "stale-rc-end")
+                let reinit = { [weak self] in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.lifecycleGeneration == generation,
+                              self.sceneIsActive, self.dsready,
+                              !self.backgroundSuspendInFlight, !self.lifecycleTeardownInFlight else { return }
+                        self.rcinitRecovering(process: "SpringBoard", migbypass: false)
+                    }
+                }
+                if DecryptRunCoordinator.shared.hasActiveDecryptJob() {
+                    DecryptRunCoordinator.shared.afterActiveDecryptJob { reinit() }
+                } else {
+                    reinit()
+                }
             }
         }
     }
@@ -745,13 +1482,14 @@ final class laramgr: ObservableObject {
             return
         }
         guard !lifecycleTeardownInFlight, !sceneResume.running else { return }
-        // Foreground may activate the socket carrier again. If the exploit was
-        // still initializing while backgrounded it may have completed on the
-        // ANE fallback; the resume below restores the socket carrier if needed.
-        ds_clear_carrier_suspension()
         // Never rerun ds_run() on foreground: only reopen the socket carrier
-        // and reinitialize RemoteCall if it was active before suspension.
+        // through ds_resume_carrier() (which clears the I/O gate only after
+        // success) and reinitialize RemoteCall if it was active before suspend.
         if dsready {
+            if ds_is_carrier_suspended() {
+                resumeAfterBackground()
+                return
+            }
             if let proc = sbProc, rcready {
                 let pid = proc.pid
                 if proc.isBroken || (pid > 0 && kill(pid, 0) != 0 && errno == ESRCH) {
@@ -759,6 +1497,7 @@ final class laramgr: ObservableObject {
                     rebuildStaleRemoteCall(proc, reason: why)
                 } else {
                     cy_resume_external_proc()
+                    ch_remote_end_drain()
                     logmsg("lifecycle foreground: preserving exploit and RemoteCall")
                 }
             } else {
@@ -781,11 +1520,27 @@ final class laramgr: ObservableObject {
     func maybeReinitAfterLifecycle() {
         print("[lifecycle] maybeReinit active=\(sceneIsActive) inFlight=\(lifecycleTeardownInFlight) dsrunning=\(dsrunning) dsready=\(dsready) wasDs=\(wasDsReadyBeforeLifecycle) wasRc=\(wasRcReadyBeforeLifecycle)")
         fflush(stdout)
-        guard sceneIsActive, !lifecycleTeardownInFlight, !dsrunning, !dsready else { return }
-        guard wasDsReadyBeforeLifecycle else { return }
+        guard sceneIsActive, !lifecycleTeardownInFlight, !dsrunning, !dsready,
+              !lifecycleReinitBlocked else { return }
+        if !wasDsReadyBeforeLifecycle {
+            // Backgrounding before the first exploit run leaves the carrier
+            // suspended. Recover the carrier for a manual Run without running
+            // ds_run() automatically on foreground.
+            if carrierSuspendedForLifecycle || ds_is_carrier_suspended() {
+                ds_prepare_carrier_reinit()
+                carrierSuspendedForLifecycle = false
+                _ = lara_ext_set_kernel_io_enabled(true)
+                wasRcReadyBeforeLifecycle = false
+                logmsg("lifecycle foreground: cleared pre-exploit carrier suspension; ready for manual Run")
+            }
+            return
+        }
         wasDsReadyBeforeLifecycle = false
         let reinitRc = wasRcReadyBeforeLifecycle
         wasRcReadyBeforeLifecycle = false
+        // Allow krw_init to set up the carrier again, but keep the bridge I/O
+        // gate closed until run() succeeds and reinit is actually ready.
+        ds_prepare_carrier_reinit()
         logmsg("lifecycle foreground reinit (rc=\(reinitRc))")
         run { [weak self] success in
             guard let self else { return }
@@ -1306,6 +2061,9 @@ final class laramgr: ObservableObject {
         rcrunning = true
         rcLastError = nil
         rcInitSeq += 1
+        cleanupQueue.async { [weak self] in
+            self?.drainDeferredDestroyProcs(context: "rcinit-start")
+        }
         let initSeq = rcInitSeq
         let generation = lifecycleGeneration
         let rcInitStart = CFAbsoluteTimeGetCurrent()
@@ -1315,10 +2073,12 @@ final class laramgr: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 20.0) { [weak self] in
             guard let self else { return }
             guard self.rcrunning && self.rcInitSeq == initSeq && !self.rcready else { return }
-            self.rcInitSeq += 1
-            self.rcrunning = false
-            self.rcLastError = "RemoteCall init timed out after 20s"
-            self.logmsg("remote call init timed out after 20s on \(process) (generation \(generation))")
+            // Do not clear rcrunning or advance rcInitSeq here: the C init may
+            // still be writing to SpringBoard. Keep rcrunning true until that
+            // init actually returns so a retry cannot start a second
+            // overlapping RemoteCall init on the same target.
+            self.rcLastError = "RemoteCall init timed out after 20s; still waiting for init to return"
+            self.logmsg("remote call init timed out after 20s on \(process) (generation \(generation)); keeping init serialized")
             completion?(false)
         }
         
@@ -1330,9 +2090,7 @@ final class laramgr: ObservableObject {
                     self.logmsg("remote call init finished after timeout/supersede; discarding")
                     if let proc {
                         self.cleanupQueue.async {
-                            let preserveTheme = !proc.isBroken && proc.isTargetAlive
-                            cy_clear_external_proc_if_matches(proc, preserveTheme)
-                            proc.destroy()
+                            self.destroyDiscardedProc(proc, context: "rcinit-discard")
                         }
                     }
                     return
@@ -1343,9 +2101,7 @@ final class laramgr: ObservableObject {
                     self.rcrunning = false
                     if let proc {
                         self.cleanupQueue.async {
-                            let preserveTheme = !proc.isBroken && proc.isTargetAlive
-                            cy_clear_external_proc_if_matches(proc, preserveTheme)
-                            proc.destroy()
+                            self.destroyDiscardedProc(proc, context: "rcinit-lifecycle-discard")
                         }
                     }
                     completion?(false)
@@ -1356,10 +2112,20 @@ final class laramgr: ObservableObject {
                 if success, let proc {
                     cy_resume_external_proc()
                     ch_remote_set_session(proc)
+                    ch_remote_end_drain()
+                    lara_retry_extension_sb_cleanup()
                     self.logmsg("remote call initialized on \(process)")
                     self.rcLastError = nil
                     self.rcrunning = false
                     self.rcready = true
+                    self.cleanupQueue.async { [weak self] in
+                        guard let self else { return }
+                        // Successful reinit/rebind reopens deferred-destroy
+                        // processing after any prior suspend.
+                        self.carrierSuspendedForLifecycle = false
+                        cy_resume_deferred_remote_call_destroys()
+                        self.drainDeferredDestroyProcs(context: "rcinit")
+                    }
                 } else {
                     self.logmsg("remote call init failed on \(process)")
                     let error = RemoteCall.lastInitError()
@@ -1377,12 +2143,14 @@ final class laramgr: ObservableObject {
     }
     
     func rcinitDaemon(serviceName: String, framework: String? = nil, process: String, migbypass: Bool = false, completion: ((RemoteCall?) -> Void)? = nil) {
-        guard dsready, let sbProc else {
+        guard dsready, let sbProc, !rcrunning, !sceneTransitioning,
+              !lifecycleTeardownInFlight, !appInBackground else {
             completion?(nil)
             return
         }
         
         rcrunning = true
+        let generation = lifecycleGeneration
         logmsg("initializing remote call on \(process)...")
         
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1392,14 +2160,29 @@ final class laramgr: ObservableObject {
             }
             
             let proc = RemoteCall(process: process, useMigFilterBypass: migbypass)
-            completion?(proc)
             
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self else {
+                    completion?(nil)
+                    return
+                }
+                let stale = self.lifecycleGeneration != generation ||
+                    self.lifecycleTeardownInFlight || self.backgroundSuspendInFlight ||
+                    self.appInBackground || !self.dsready
+                if stale {
+                    self.rcrunning = false
+                    if let proc {
+                        self.cleanupQueue.async { [weak self] in
+                            self?.destroyDiscardedProc(proc, context: "rcinitDaemon-lifecycle-discard")
+                        }
+                    }
+                    self.logmsg("remote call init on \(process) finished after lifecycle change; discarding")
+                    completion?(nil)
+                    return
+                }
                 let success = proc != nil
                 if success {
                     self.logmsg("remote call initialized on \(process)")
-                    self.rcrunning = false
                 } else {
                     let error = RemoteCall.lastInitError()
                     if let error, !error.isEmpty {
@@ -1407,8 +2190,9 @@ final class laramgr: ObservableObject {
                     } else {
                         self.logmsg("remote call init failed on \(process)")
                     }
-                    self.rcrunning = false
                 }
+                self.rcrunning = false
+                completion?(proc)
             }
         }
     }
@@ -1419,22 +2203,40 @@ final class laramgr: ObservableObject {
             return
         }
         logmsg("destroying remote call session...")
+        cancelActiveDecryptForLifecycle("rcdestroy")
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
+        let generation = lifecycleGeneration
+        let deadline = CFAbsoluteTimeGetCurrent() + 11.0
         rcready = false
         let proc = sbProc
         let yt = ytProc
         sbProc = nil
         ytProc = nil
         cleanupQueue.async { [weak self] in
-            ch_remote_wait_drain()
-            let preserveTheme = (proc != nil && !proc!.isBroken && proc!.isTargetAlive)
-            cy_clear_external_proc_preserving_theme(preserveTheme)
-            proc?.destroy()
-            yt?.destroy()
-            DispatchQueue.main.async {
-                self?.logmsg("remote call session destroyed")
-                completion?()
+            guard let self else { return }
+            guard self.lifecycleGeneration == generation else {
+                self.retainSupersededRemoteCalls([proc, yt], context: "rcdestroy")
+                return
+            }
+            self.drainDeferredDestroyProcs(context: "rcdestroy-start")
+            self.prepareExtensionCleanupBeforeTeardown(context: "rcdestroy",
+                                                       generation: generation,
+                                                       deadline: deadline) { [weak self] in
+                guard let self else { return }
+                guard self.lifecycleGeneration == generation else {
+                    self.retainSupersededRemoteCalls([proc, yt], context: "rcdestroy")
+                    return
+                }
+                let drained = self.prepareRemoteCallTeardown()
+                let preserveTheme = (proc != nil && !proc!.isBroken && proc!.isTargetAlive)
+                cy_clear_external_proc_preserving_theme(preserveTheme)
+                self.destroyRemoteCallsIfSafe(drained, proc, yt, context: "rcdestroy")
+                self.drainDeferredDestroyProcs(context: "rcdestroy-end")
+                DispatchQueue.main.async {
+                    self.logmsg("remote call session destroyed")
+                    completion?()
+                }
             }
         }
     }

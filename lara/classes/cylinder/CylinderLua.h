@@ -22,6 +22,11 @@ typedef void CLCylinderEngine;
 CLCylinderEngine *cl_engine_create(const char *const *paths, int count, int randomize);
 void cl_engine_destroy(CLCylinderEngine *engine);
 
+/// Validates that a Lua light-userdata view/layer handle still belongs to the
+/// engine's current page context (stale handles from a previous geometry are
+/// rejected before any dereference).
+int cl_handle_is_live(void *luaState, const void *handle);
+
 /// Number of scripts still alive (failed scripts are removed like Cylinder).
 int cl_engine_loaded_count(CLCylinderEngine *engine);
 

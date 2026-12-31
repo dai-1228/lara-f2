@@ -14,6 +14,7 @@
 #import "themer.h"
 #import "../../kexploit/TaskRop/RemoteCall.h"
 #import "../../kexploit/krw_bridge.h"
+#import "../../kexploit/decrypt.h"
 #import "../../kexploit/utils.h"
 #import "../../kexploit/pe/apfs.h"
 
@@ -27,6 +28,7 @@
 #import <string.h>
 #import <unistd.h>
 #import <errno.h>
+#import <dispatch/dispatch.h>
 
 NSString * const kSettingsSnowBoardLiteEnabled = @"SnowBoardLiteEnabled";
 NSString * const kSettingsSnowBoardLiteSelectedThemeID = @"SnowBoardLiteSelectedThemeID";
@@ -34,6 +36,216 @@ NSString * const kSettingsSnowBoardLiteSelectedThemeID = @"SnowBoardLiteSelected
 static RemoteCall *gCYProc = nil;
 static bool gCYProcOwned = false;
 static pthread_mutex_t gCYProcLock = PTHREAD_MUTEX_INITIALIZER;
+// Deferred explicit destroys: a RemoteCall that could not be detached/idle
+// safely must stay retained until no session operation token or RPC can still
+// reference it, otherwise ARC would release it immediately and run
+// destroyRemoteCall synchronously on the cleanup queue (possibly after carrier
+// suspend). Bounded retry drains when CHRemote reports idle.
+static NSMutableArray *gCYDeferredDestroyProcs = nil;
+static NSMutableArray *gCYLeakedDestroyProcs = nil;
+static pthread_mutex_t gCYDeferredDestroyLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gCYDeferredDestroyRunLock = PTHREAD_MUTEX_INITIALIZER;
+static int gCYDeferredDestroyRetryAttempts = 0;
+static void (*gCYDeferredDestroyScheduler)(void) = NULL;
+static bool gCYDeferredDestroyPaused = false;
+
+static void cy_leak_one_locked(RemoteCall *proc)
+{
+    if (!proc) return;
+    if (!gCYLeakedDestroyProcs) {
+        gCYLeakedDestroyProcs = [[NSMutableArray alloc] init];
+    }
+    if ([gCYLeakedDestroyProcs indexOfObjectIdenticalTo:proc] == NSNotFound) {
+        [gCYLeakedDestroyProcs addObject:proc];
+    }
+}
+
+void cy_set_deferred_destroy_scheduler(void (*scheduler)(void))
+{
+    pthread_mutex_lock(&gCYDeferredDestroyLock);
+    gCYDeferredDestroyScheduler = scheduler;
+    pthread_mutex_unlock(&gCYDeferredDestroyLock);
+}
+
+void cy_pause_deferred_remote_call_destroys(void)
+{
+    __atomic_store_n(&gCYDeferredDestroyPaused, true, __ATOMIC_SEQ_CST);
+}
+
+void cy_resume_deferred_remote_call_destroys(void)
+{
+    __atomic_store_n(&gCYDeferredDestroyPaused, false, __ATOMIC_SEQ_CST);
+}
+
+void cy_leak_deferred_remote_calls_at_suspend(void)
+{
+    // Close the destroy gate before taking the run lock so no drain can start
+    // after this point; wait for an in-progress destroy to finish while the
+    // carrier is still active.
+    __atomic_store_n(&gCYDeferredDestroyPaused, true, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&gCYDeferredDestroyRunLock);
+    NSArray *pending = nil;
+    pthread_mutex_lock(&gCYDeferredDestroyLock);
+    if (gCYDeferredDestroyProcs.count > 0) {
+        pending = [gCYDeferredDestroyProcs copy];
+        [gCYDeferredDestroyProcs removeAllObjects];
+    }
+    gCYDeferredDestroyRetryAttempts = 0;
+    for (RemoteCall *old in pending) cy_leak_one_locked(old);
+    pthread_mutex_unlock(&gCYDeferredDestroyLock);
+    pthread_mutex_unlock(&gCYDeferredDestroyRunLock);
+    if (pending.count > 0) {
+        log_user("[RC] leaking %lu deferred RemoteCall session(s) at carrier suspend (no post-suspend destroy)\n",
+                 (unsigned long)pending.count);
+    }
+}
+
+static bool cy_destroy_allowed_now(void)
+{
+    if (__atomic_load_n(&gCYDeferredDestroyPaused, __ATOMIC_SEQ_CST)) return false;
+    if (!ds_is_ready() || ds_is_carrier_suspended()) return false;
+    if (!lara_ext_kernel_io_is_enabled()) return false;
+    return true;
+}
+
+static void cy_schedule_deferred_destroy_drain(void)
+{
+    if (__atomic_load_n(&gCYDeferredDestroyPaused, __ATOMIC_SEQ_CST)) return;
+    void (*scheduler)(void) = NULL;
+    pthread_mutex_lock(&gCYDeferredDestroyLock);
+    scheduler = gCYDeferredDestroyScheduler;
+    pthread_mutex_unlock(&gCYDeferredDestroyLock);
+    if (scheduler) scheduler();
+}
+
+void cy_drain_deferred_remote_calls(void)
+{
+    if (!cy_destroy_allowed_now()) return;
+    pthread_mutex_lock(&gCYDeferredDestroyRunLock);
+    if (!cy_destroy_allowed_now()) {
+        pthread_mutex_unlock(&gCYDeferredDestroyRunLock);
+        return;
+    }
+    pthread_mutex_lock(&gCYDeferredDestroyLock);
+    NSArray *snapshot = gCYDeferredDestroyProcs.count > 0
+        ? [gCYDeferredDestroyProcs copy] : nil;
+    pthread_mutex_unlock(&gCYDeferredDestroyLock);
+    if (snapshot.count == 0) {
+        pthread_mutex_unlock(&gCYDeferredDestroyRunLock);
+        return;
+    }
+    // Wait only for tokens/RPCs that retain each deferred proc, not unrelated
+    // new-session operations sharing the global token counter.
+    bool allIdle = true;
+    for (RemoteCall *old in snapshot) {
+        if (!ch_remote_proc_idle_timeout(old, 0.0)) {
+            allIdle = false;
+            break;
+        }
+    }
+    if (!allIdle) {
+        pthread_mutex_lock(&gCYDeferredDestroyLock);
+        bool retry = (gCYDeferredDestroyProcs.count > 0 &&
+                      gCYDeferredDestroyRetryAttempts < 40 &&
+                      !__atomic_load_n(&gCYDeferredDestroyPaused, __ATOMIC_SEQ_CST));
+        if (retry) gCYDeferredDestroyRetryAttempts++;
+        pthread_mutex_unlock(&gCYDeferredDestroyLock);
+        pthread_mutex_unlock(&gCYDeferredDestroyRunLock);
+        if (retry) cy_schedule_deferred_destroy_drain();
+        return;
+    }
+    NSArray *pending = nil;
+    pthread_mutex_lock(&gCYDeferredDestroyLock);
+    if (__atomic_load_n(&gCYDeferredDestroyPaused, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_unlock(&gCYDeferredDestroyLock);
+        pthread_mutex_unlock(&gCYDeferredDestroyRunLock);
+        return;
+    }
+    if (gCYDeferredDestroyProcs.count > 0) {
+        // Re-check procs added after the snapshot before removing anything.
+        NSMutableArray *ready = [NSMutableArray array];
+        for (RemoteCall *old in gCYDeferredDestroyProcs) {
+            if ([snapshot containsObject:old]) [ready addObject:old];
+        }
+        if (ready.count > 0) {
+            pending = [ready copy];
+            [gCYDeferredDestroyProcs removeObjectsInArray:ready];
+        }
+    }
+    gCYDeferredDestroyRetryAttempts = 0;
+    pthread_mutex_unlock(&gCYDeferredDestroyLock);
+    if (pending.count == 0) {
+        pthread_mutex_unlock(&gCYDeferredDestroyRunLock);
+        return;
+    }
+    NSMutableArray *still = nil;
+    for (RemoteCall *old in pending) {
+        if (!cy_destroy_allowed_now()) {
+            if (!still) still = [[NSMutableArray alloc] init];
+            [still addObject:old];
+            continue;
+        }
+        if (ch_remote_copy_session() == old) {
+            (void)ch_remote_detach_session_timeout(0.0);
+        }
+        RemoteCall *bound = ch_remote_copy_session();
+        if (bound == old || !ch_remote_proc_idle_timeout(old, 0.0)) {
+            bound = nil;
+            if (!still) still = [[NSMutableArray alloc] init];
+            [still addObject:old];
+            continue;
+        }
+        bound = nil;
+        @try {
+            [old destroyRemoteCall];
+        } @catch (NSException *ex) {
+            (void)ex;
+            // Never let ARC release a partially-destroyed RemoteCall and run
+            // destroyRemoteCall again off cleanupQueue / post-suspend.
+            pthread_mutex_lock(&gCYDeferredDestroyLock);
+            cy_leak_one_locked(old);
+            pthread_mutex_unlock(&gCYDeferredDestroyLock);
+        }
+    }
+    if (still.count > 0) {
+        bool retry = false;
+        pthread_mutex_lock(&gCYDeferredDestroyLock);
+        if (!cy_destroy_allowed_now()) {
+            for (RemoteCall *old in still) cy_leak_one_locked(old);
+        } else {
+            if (!gCYDeferredDestroyProcs) {
+                gCYDeferredDestroyProcs = [[NSMutableArray alloc] init];
+            }
+            for (RemoteCall *old in still) {
+                if ([gCYDeferredDestroyProcs indexOfObjectIdenticalTo:old] == NSNotFound) {
+                    [gCYDeferredDestroyProcs addObject:old];
+                }
+            }
+            retry = (gCYDeferredDestroyProcs.count > 0 &&
+                     gCYDeferredDestroyRetryAttempts < 40);
+            if (retry) gCYDeferredDestroyRetryAttempts++;
+        }
+        pthread_mutex_unlock(&gCYDeferredDestroyLock);
+        if (retry) cy_schedule_deferred_destroy_drain();
+    }
+    pthread_mutex_unlock(&gCYDeferredDestroyRunLock);
+}
+
+static void cy_defer_destroy_remote_call(RemoteCall *proc)
+{
+    if (!proc) return;
+    pthread_mutex_lock(&gCYDeferredDestroyLock);
+    if (!gCYDeferredDestroyProcs) {
+        gCYDeferredDestroyProcs = [[NSMutableArray alloc] init];
+    }
+    if ([gCYDeferredDestroyProcs indexOfObjectIdenticalTo:proc] == NSNotFound) {
+        [gCYDeferredDestroyProcs addObject:proc];
+    }
+    gCYDeferredDestroyRetryAttempts = 0;
+    pthread_mutex_unlock(&gCYDeferredDestroyLock);
+    log_user("[RC] deferring RemoteCall destroy until CHRemote is idle\n");
+    cy_schedule_deferred_destroy_drain();
+}
 static bool gCYVarRW = false;
 static bool gCYQuiesced = false;
 static RemoteCallInitFailure gCYFailure = RemoteCallInitFailureNone;
@@ -41,7 +253,11 @@ static uint32_t gCYFailurePid = 0;
 
 void cy_set_external_proc(RemoteCall *proc)
 {
+    RemoteCall *oldProc = nil;
+    bool oldOwned = false;
     pthread_mutex_lock(&gCYProcLock);
+    oldProc = gCYProc;
+    oldOwned = gCYProcOwned;
     gCYProc = proc;
     gCYProcOwned = false;
     gCYFailure = RemoteCallInitFailureNone;
@@ -50,7 +266,18 @@ void cy_set_external_proc(RemoteCall *proc)
         themer_note_session((int)proc.pid, proc.taskAddr);
     }
     // Keep the shared helper session on the same process (idempotent).
+    // Do not reopen the lifecycle drain gate here: this function is called
+    // from admitted operations, and a concurrent teardown that set gOpDraining
+    // must not have its gate reopened underneath it.
     ch_remote_set_session(proc);
+    // Only a C-owned old session may enter the C deferred-destroy list;
+    // external sessions are owned and destroyed by Swift.
+    if (oldProc && oldProc != proc && oldOwned &&
+        (!cy_destroy_allowed_now() ||
+         !ch_remote_proc_idle_timeout(oldProc, 0.0))) {
+        cy_defer_destroy_remote_call(oldProc);
+    }
+    oldProc = nil;
 }
 
 void cy_set_var_rw(int ready)
@@ -65,30 +292,43 @@ void cy_set_var_rw(int ready)
 void cy_quiesce_external_proc(void)
 {
     __atomic_store_n(&gCYQuiesced, true, __ATOMIC_SEQ_CST);
-    // Wait for an in-flight direct-address call (if any) and drain whole
-    // SpringBoard operations before clearing/destroying the session.
+    // Wait (briefly bounded) for an in-flight direct-address call and drain
+    // whole SpringBoard operations before clearing/destroying the session.
+    // Swift already ran its bounded operation drain before this point; keep
+    // this grace short so a stuck RPC holding gRemoteCallLock cannot delay
+    // carrier/teardown cleanup. The gate still closes and quiesce is marked
+    // even on timeout.
     pthread_mutex_lock(&gCYProcLock);
     pthread_mutex_unlock(&gCYProcLock);
-    ch_remote_quiesce(true);
+    (void)ch_remote_quiesce_timeout(true, 0.10);
 }
 
 void cy_resume_external_proc(void)
 {
     __atomic_store_n(&gCYQuiesced, false, __ATOMIC_SEQ_CST);
-    ch_remote_quiesce(false);
+    (void)ch_remote_quiesce_timeout(false, 0.25);
+    // Safe no-op if no session is bound yet; callers bind then call again.
+    ch_remote_end_drain();
 }
 
 void cy_clear_external_proc_preserving_theme(bool preserveTheme)
 {
-    // Block and drain any in-flight whole operation / RPC before dropping the session.
+    // Teardown must not wait on gRemoteCallLock after a drain timeout: a stuck
+    // RPC can hold it for its full timeout. Close admission and mark quiesced
+    // nonblocking, then clear the global binding under gCHRemoteLock only.
+    // In-flight callers retain their own strong RemoteCall reference, and the
+    // Swift cleanup path defers destroy unless drain + detach both succeed.
     __atomic_store_n(&gCYQuiesced, true, __ATOMIC_SEQ_CST);
-    ch_remote_quiesce(true);
+    if (!ch_remote_is_quiesced()) {
+        (void)ch_remote_quiesce_timeout(true, 0.0);
+    }
     pthread_mutex_lock(&gCYProcLock);
     RemoteCall *cur = gCYProc;
+    bool curOwned = gCYProcOwned;
     gCYProc = nil;
     gCYProcOwned = false;
     pthread_mutex_unlock(&gCYProcLock);
-    RemoteCall *shared = ch_remote_get_session();
+    RemoteCall *shared = ch_remote_copy_session();
     RemoteCall *active = cur ?: shared;
     bool keepTheme = preserveTheme && active != nil && !active.isBroken && active.isTargetAlive;
     if (!keepTheme) {
@@ -96,7 +336,18 @@ void cy_clear_external_proc_preserving_theme(bool preserveTheme)
         // drop cached remote pointers so later runs never touch stale objects.
         themer_forget_remote_state();
     }
-    ch_remote_set_session(nil);
+    bool detached = ch_remote_detach_session_timeout(0.0);
+    bool destroyAllowed = detached && cy_destroy_allowed_now();
+    if (cur && curOwned &&
+        (!destroyAllowed || !ch_remote_proc_idle_timeout(cur, 0.0))) {
+        // Avoid dropping the last strong ref of a C-owned proc while an
+        // RPC/token can still use it, or while carrier/teardown is unsafe.
+        cy_defer_destroy_remote_call(cur);
+    }
+    // External (Swift-owned) shared sessions are deferred/destroyed by Swift;
+    // holding the strong snapshot until here keeps detach safe without double
+    // ownership.
+    shared = nil;
 }
 
 void cy_clear_external_proc_if_matches(RemoteCall *proc, bool preserveTheme)
@@ -105,7 +356,7 @@ void cy_clear_external_proc_if_matches(RemoteCall *proc, bool preserveTheme)
     pthread_mutex_lock(&gCYProcLock);
     RemoteCall *cur = gCYProc;
     pthread_mutex_unlock(&gCYProcLock);
-    RemoteCall *shared = ch_remote_get_session();
+    RemoteCall *shared = ch_remote_copy_session();
     if (cur != proc && shared != proc) return;
     cy_clear_external_proc_preserving_theme(preserveTheme);
 }
@@ -153,15 +404,36 @@ int init_remote_call(const char *process, bool useMigFilterBypass)
         return -1;
     }
     pthread_mutex_lock(&gCYProcLock);
-    if (gCYProcOwned && gCYProc) {
-        [gCYProc destroyRemoteCall];
-    }
+    RemoteCall *oldProc = gCYProc;
+    bool oldOwned = gCYProcOwned;
     gCYProc = proc;
     gCYProcOwned = true;
     pthread_mutex_unlock(&gCYProcLock);
+    if (oldProc && oldOwned) {
+        bool oldDetached = true;
+        RemoteCall *bound = ch_remote_copy_session();
+        if (bound == oldProc) {
+            oldDetached = ch_remote_detach_session_timeout(0.05);
+        }
+        bound = nil;
+        // Require per-proc token + RPC idle in BOTH branches: detach only
+        // waits on gRemoteCallLock, not on cleanup operation tokens.
+        bool oldIdle = oldDetached && cy_destroy_allowed_now() &&
+                       ch_remote_proc_idle_timeout(oldProc, 0.05);
+        if (oldIdle) {
+            [oldProc destroyRemoteCall];
+        } else {
+            // Old session still has a live RPC/operation token; retain it in
+            // the deferred list instead of letting ARC dealloc it now.
+            cy_defer_destroy_remote_call(oldProc);
+        }
+    }
     __atomic_store_n(&gCYQuiesced, false, __ATOMIC_SEQ_CST);
-    // Do not clear the lifecycle operation-drain gate here; only a real
-    // foreground resume (cy_resume_external_proc) may reopen admission.
+    // Do not reopen the lifecycle operation-drain gate here: init_remote_call
+    // can run inside an admitted operation (e.g. cy_begin_sb), and a concurrent
+    // teardown that set gOpDraining must not have admission reopened underneath
+    // it. Only explicit foreground resume / rcinit paths call
+    // ch_remote_end_drain() after binding the session.
     ch_remote_clear_quiesced();
     ch_remote_set_session(proc);
     return 0;
@@ -187,20 +459,62 @@ int destroy_remote_call(void)
     gCYProc = nil;
     gCYProcOwned = false;
     pthread_mutex_unlock(&gCYProcLock);
-    if (ch_remote_get_session() == proc) ch_remote_set_session(nil);
+    bool detached = true;
     if (proc && owned) {
-        [proc destroyRemoteCall];
+        RemoteCall *bound = ch_remote_copy_session();
+        if (bound == proc) {
+            detached = ch_remote_detach_session_timeout(0.25);
+        }
+        bound = nil;
+        // Detach only waits on gRemoteCallLock; also require the per-proc
+        // token count and RPC lock to be idle before destroy in all cases.
+        if (detached) {
+            detached = cy_destroy_allowed_now() &&
+                       ch_remote_proc_idle_timeout(proc, 0.25);
+        }
     }
+    if (proc && owned) {
+        if (detached) {
+            [proc destroyRemoteCall];
+        } else {
+            // A stuck RPC or session operation token may still reference proc;
+            // retain it until CHRemote reports idle instead of letting ARC
+            // run destroyRemoteCall on release.
+            cy_defer_destroy_remote_call(proc);
+        }
+    }
+    proc = nil;
+    cy_drain_deferred_remote_calls();
     return 0;
 }
 
 void abandon_remote_call(void)
 {
+    RemoteCall *oldProc = nil;
+    bool oldOwned = false;
     pthread_mutex_lock(&gCYProcLock);
+    oldProc = gCYProc;
+    oldOwned = gCYProcOwned;
     gCYProc = nil;
     gCYProcOwned = false;
     pthread_mutex_unlock(&gCYProcLock);
-    if (ch_remote_get_session() != nil) ch_remote_set_session(nil);
+    bool detached = true;
+    RemoteCall *bound = ch_remote_copy_session();
+    if (oldProc && bound == oldProc) {
+        detached = ch_remote_detach_session_timeout(0.25);
+    }
+    bound = nil;
+    if (oldProc && oldOwned) {
+        // Respect detach failure: a still-bound session or live RPC/token
+        // must keep the object retained until CHRemote reports idle.
+        if (detached && cy_destroy_allowed_now() &&
+            ch_remote_proc_idle_timeout(oldProc, 0.0)) {
+            [oldProc destroyRemoteCall];
+        } else {
+            cy_defer_destroy_remote_call(oldProc);
+        }
+    }
+    oldProc = nil;
 }
 
 bool remote_call_has_local_state(void) { return gCYProc != nil; }
@@ -213,7 +527,7 @@ int remote_call_current_pid(void)
 {
     // The shared CHRemote session is the authoritative binding (Tweak Loader
     // and SnowBoard Lite bind it directly, not only via gCYProc).
-    RemoteCall *p = ch_remote_get_session();
+    RemoteCall *p = ch_remote_copy_session();
     if (!p) {
         pthread_mutex_lock(&gCYProcLock);
         p = gCYProc;
@@ -226,12 +540,14 @@ uint64_t remote_call_current_process_generation(void)
     // Use the shared monotonic generation: it survives a same-SpringBoard
     // session handoff (background/foreground) and increments on a respawn,
     // unlike hashing a RemoteCall object address that malloc may reuse.
-    if (!ch_remote_get_session()) return 0;
+    RemoteCall *p = ch_remote_copy_session();
+    if (!p) return 0;
     return ch_remote_call_current_process_generation();
 }
 bool remote_call_current_success(void)
 {
-    return (gCYProc != nil || ch_remote_get_session() != nil) && ch_r_last_call_ok();
+    RemoteCall *p = ch_remote_copy_session();
+    return (gCYProc != nil || p != nil) && ch_r_last_call_ok();
 }
 bool remote_call_last_call_ok(void) { return ch_r_last_call_ok(); }
 uint64_t remote_call_total_calls(void) { return ch_r_perf_round_trips(); }
