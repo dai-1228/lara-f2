@@ -464,11 +464,27 @@ public func createZipArchive(fromDirectory sourceURL: URL, to destinationURL: UR
         throw ZipError.unsupportedCompression
     }
 
-    let resolvedSource = sourceURL.resolvingSymlinksInPath()
-    let sourcePrefix = resolvedSource.path.hasSuffix("/") ? resolvedSource.path : resolvedSource.path + "/"
-    let destinationPath = destinationURL.resolvingSymlinksInPath().path
+    let baseSource = sourceURL.standardizedFileURL
+    let resolvedSource = baseSource.resolvingSymlinksInPath().standardizedFileURL
+    let destinationPath = destinationURL.resolvingSymlinksInPath().standardizedFileURL.path
 
-    guard let enumerator = fm.enumerator(at: resolvedSource, includingPropertiesForKeys: nil, options: []) else {
+    // FileManager may return /private/var paths while NSSearchPath returns
+    // /var (or vice versa). Accept both spellings of the source root so the
+    // prefix check does not reject valid staged Payload paths.
+    var sourcePrefixes = Set<String>()
+    for candidate in [baseSource.path, resolvedSource.path, sourceURL.path] {
+        var clean = candidate
+        while clean.count > 1 && clean.hasSuffix("/") { clean.removeLast() }
+        if clean.isEmpty { continue }
+        sourcePrefixes.insert(clean + "/")
+        if clean.hasPrefix("/private/") {
+            sourcePrefixes.insert(String(clean.dropFirst("/private".count)) + "/")
+        } else if clean.hasPrefix("/") {
+            sourcePrefixes.insert("/private" + clean + "/")
+        }
+    }
+
+    guard let enumerator = fm.enumerator(at: baseSource, includingPropertiesForKeys: nil, options: []) else {
         let error = "(zip) cannot enumerate source directory"
         mgr.logmsg(error)
         throw ZipError.corruptArchive(error)
@@ -476,14 +492,26 @@ public func createZipArchive(fromDirectory sourceURL: URL, to destinationURL: UR
 
     var items: [ZipBuildItem] = []
     for case let fileURL as URL in enumerator {
-        let fullPath = fileURL.path
-        guard fullPath.hasPrefix(sourcePrefix) else {
-            let msg = "(zip) unexpected path outside source: \(fullPath)"
+        let rawPath = fileURL.path
+        var fullPath = rawPath
+        var matchedPrefix: String? = nil
+        for candidatePath in [rawPath, fileURL.standardizedFileURL.path] {
+            for prefix in sourcePrefixes where candidatePath.hasPrefix(prefix) {
+                matchedPrefix = prefix
+                fullPath = candidatePath
+                break
+            }
+            if matchedPrefix != nil { break }
+        }
+        guard let prefix = matchedPrefix else {
+            let msg = "(zip) unexpected path outside source: \(rawPath) (prefixes: \(sourcePrefixes.sorted().joined(separator: ", ")))"
             mgr.logmsg(msg)
             throw ZipError.corruptArchive(msg)
         }
-        if fullPath == destinationPath || fullPath == destinationURL.standardizedFileURL.path { continue }
-        let relPath = String(fullPath.dropFirst(sourcePrefix.count))
+        if fullPath == destinationPath ||
+           fullPath == destinationURL.standardizedFileURL.path ||
+           fileURL.standardizedFileURL.path == destinationPath { continue }
+        let relPath = String(fullPath.dropFirst(prefix.count))
         if relPath.isEmpty { continue }
         var st = stat()
         guard lstat(fullPath, &st) == 0 else {
