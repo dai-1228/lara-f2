@@ -27,6 +27,7 @@ struct DecryptView: View {
     @State private var apps: [DecryptApp] = []
     @State private var decryptingbid: String? = nil
     @State private var pendingdecrypt: DecryptApp? = nil
+    @State private var decryptToken: UUID? = nil
     @State private var errormsg: String? = nil
     @State private var warnmsg: String? = nil
 
@@ -107,6 +108,7 @@ struct DecryptView: View {
                 } else {
                     errormsg = "App is not running, try again."
                     decryptingbid = nil
+                    decryptToken = nil
                 }
             }
         }
@@ -210,6 +212,7 @@ struct DecryptView: View {
         errormsg = nil
         warnmsg = nil
         decryptingbid = app.bundleID
+        decryptToken = UUID()
 
         let pid = find_process_pid(app.executable)
         if pid > 0 {
@@ -227,6 +230,7 @@ struct DecryptView: View {
                 UIApplication.shared.endBackgroundTask(bgTask)
                 pendingdecrypt = nil
                 decryptingbid = nil
+                decryptToken = nil
                 errormsg = "Could not launch app. Open it manually."
                 return
             }
@@ -235,22 +239,18 @@ struct DecryptView: View {
                 launch_app(Bundle.main.bundleIdentifier!)
                 usleep(500000)
 
-                if self.pendingdecrypt != nil {
-                    self.pendingdecrypt = nil
-                    let foundPid = find_process_pid(app.executable)
-                    if foundPid > 0 {
-                        DispatchQueue.main.async {
+                DispatchQueue.main.async {
+                    if self.pendingdecrypt != nil {
+                        self.pendingdecrypt = nil
+                        let foundPid = find_process_pid(app.executable)
+                        if foundPid > 0 {
                             self.doDecrypt(app, pid: foundPid)
-                        }
-                    } else {
-                        DispatchQueue.main.async {
+                        } else {
                             self.decryptingbid = nil
+                            self.decryptToken = nil
                             self.errormsg = "Process not found after launch. Try manually."
                         }
                     }
-                }
-
-                DispatchQueue.main.async {
                     UIApplication.shared.endBackgroundTask(bgTask)
                 }
             }
@@ -258,6 +258,8 @@ struct DecryptView: View {
     }
 
     func doDecrypt(_ app: DecryptApp, pid: pid_t) {
+        guard decryptToken != nil else { return }
+        decryptToken = nil
         let appName = (app.bundlePath as NSString).lastPathComponent
         let ipaName = app.name
             .replacingOccurrences(of: " ", with: "")
@@ -307,6 +309,7 @@ struct DecryptView: View {
                 return
             }
 
+            laramgr.shared.logmsg("(decrypt) scanning bundle...")
             var decCount: Int32 = 0
             var plainCount: Int32 = 0
             var failCount: Int32 = 0
@@ -330,6 +333,7 @@ struct DecryptView: View {
                 return
             }
 
+            laramgr.shared.logmsg("(decrypt) packing IPA...")
             do {
                 try fm.moveItem(atPath: destAppPath, toPath: payloadAppPath)
             } catch {
@@ -358,6 +362,7 @@ struct DecryptView: View {
             }
 
             cleanupWork()
+            laramgr.shared.logmsg("(decrypt) IPA packed")
 
             DispatchQueue.main.async {
                 decryptingbid = nil
